@@ -1,0 +1,839 @@
+/**
+ * UI-facing memory operations. Every method resolves a root key
+ * (`user`, `project:<workspaceId>`, `session:<sessionId>`) and returns a
+ * JSON-friendly `{ ok: true, ... }` or `{ ok: false, error, code? }`.
+ * Unexpected storage failures propagate so the HTTP layer can answer 500.
+ *
+ * @module dsh-memory/host/service
+ */
+
+import { basename } from 'node:path'
+
+import { limitsFor } from '../src/constants.js'
+import { resolveProjectMemoryRoot } from '../src/paths.js'
+import { MemoryStore } from '../src/store.js'
+import { buildGraph, neighborsFor } from '../src/graph.js'
+import { auditMemory } from '../src/audit.js'
+import { buildMaintenancePrompt, parseMaintenanceResponse } from '../src/prompt.js'
+import { applyProposal } from '../src/maintenance.js'
+import { isAlwaysOnFile, isSafeMemoryFile } from '../src/paths.js'
+import { ALWAYS_ON_FILE } from '../src/constants.js'
+import { memoryError } from './budget.js'
+
+const PLAN_TTL_MS = 60 * 60 * 1000
+const MAX_PLANS = 20
+
+export class MemoryService {
+  /**
+   * @param {{config: Record<string, unknown>, registry: import('./context.js').MemoryContextRegistry, logger?: {warn: (message: string) => void}, getWorkspaceRegistry?: () => unknown}} options
+   */
+  constructor({ config, registry, logger, getWorkspaceRegistry }) {
+    this.config = config
+    this.registry = registry
+    this.logger = logger
+    this.getWorkspaceRegistry = typeof getWorkspaceRegistry === 'function' ? getWorkspaceRegistry : () => undefined
+    this.llm = undefined
+    this.agentDefaultModel = undefined
+    /** @type {Map<string, {planId: string, root: string, proposals: Array<object>, createdAt: number}>} */
+    this.plans = new Map()
+    this.planSeq = 0
+  }
+
+  /**
+   * @param {{llm?: unknown, agentDefaultModel?: unknown}} services
+   */
+  setLlm({ llm, agentDefaultModel }) {
+    this.llm = llm
+    this.agentDefaultModel = agentDefaultModel
+  }
+
+  clearLlm() {
+    this.llm = undefined
+    this.agentDefaultModel = undefined
+  }
+
+  /* ------------------------------------------------------------------ status */
+
+  async status() {
+    return this._guard('status', async () => {
+      const roots = [{
+        key: 'user',
+        scope: 'user',
+        rootDir: this.registry.userRootDir,
+        label: 'User',
+      }]
+      const seen = new Set(['user'])
+      const workspaceRegistry = this._workspaceRegistry()
+      let workspaces = []
+      try {
+        workspaces = workspaceRegistry?.list?.() ?? []
+      } catch {
+        workspaces = []
+      }
+      for (const workspace of Array.isArray(workspaces) ? workspaces : []) {
+        const id = typeof workspace?.id === 'string' ? workspace.id : undefined
+        if (id === undefined) continue
+        const key = `project:${id}`
+        if (seen.has(key)) continue
+        const workspacePath = typeof workspace.path === 'string' ? workspace.path : id
+        const rootDir = resolveProjectMemoryRoot({
+          storageRoot: this.registry.storageRoot,
+          workspacePath,
+          workspaceId: id,
+        })
+        roots.push({
+          key,
+          scope: 'project',
+          rootDir,
+          label: workspace.title || basename(workspacePath) || id,
+        })
+        seen.add(key)
+      }
+      for (const { sessionId, context } of this.registry.listContexts()) {
+        const key = `session:${sessionId}`
+        if (seen.has(key)) continue
+        roots.push({ key, scope: 'project', rootDir: context.rootDir, label: `Session ${sessionId}` })
+        seen.add(key)
+      }
+      return { ok: true, storageRoot: this.registry.storageRoot, roots }
+    })
+  }
+
+  /* ------------------------------------------------------------------- files */
+
+  async listFiles(rootKey) {
+    return this._guard('list files', async () => {
+      const desc = await this._prepared(rootKey)
+      const store = this._targetStore(desc)
+      const entries = await store.listEntries({ includeInvalid: true })
+      const usage = await store.usage()
+      return {
+        ok: true,
+        root: desc.key,
+        scope: desc.scope,
+        entries: entries.map((entry) => ({ ...entry, scope: desc.scope })),
+        usage: { ...usage, mergedIndex: await this._mergedIndexUsage(desc, store, usage) },
+        limits: limitsFor(this.config),
+      }
+    })
+  }
+
+  async readFile(rootKey, file) {
+    return this._guard('read file', async () => {
+      const desc = await this._prepared(rootKey)
+      const name = validFile(file)
+      const store = this._targetStore(desc)
+      const entry = await store.readFile(name)
+      const entriesByScope = await this._entriesFor(desc)
+      const graph = buildGraph({ userEntries: entriesByScope.user, projectEntries: entriesByScope.project })
+      const node = graph.nodes?.find((candidate) => candidate.scope === desc.scope && candidate.file === name)
+      const neighbors = node === undefined ? undefined : neighborsFor(graph, node.id)
+      const bodyLines = entry.body === '' ? [] : entry.body.split('\n').map((text, index) => ({ index, text }))
+      return {
+        ok: true,
+        root: desc.key,
+        scope: desc.scope,
+        file: name,
+        content: entry.content,
+        meta: entry.meta,
+        body: entry.body,
+        bodyLines,
+        revision: entry.revision,
+        valid: entry.valid !== false,
+        errors: entry.errors ?? [],
+        links: neighbors?.outLinks ?? [],
+        backlinks: neighbors?.backlinks ?? [],
+        neighbors: {
+          outLinks: neighbors?.outLinks ?? [],
+          backlinks: neighbors?.backlinks ?? [],
+          sameTag: neighbors?.sameTag ?? [],
+          totals: neighbors?.totals ?? {},
+        },
+      }
+    })
+  }
+
+  async updateFile(rootKey, input = {}) {
+    return this._guard('update file', async () => {
+      const desc = await this._prepared(rootKey)
+      const name = validFile(input.file)
+      const store = this._targetStore(desc)
+      const patch = {}
+      if (input.body !== undefined) {
+        if (typeof input.body !== 'string') throw memoryError('MEMORY_ARGUMENT', 'body must be a string')
+        patch.body = input.body
+      }
+      for (const field of ['title', 'description']) {
+        if (input[field] !== undefined) {
+          if (typeof input[field] !== 'string' || input[field].trim().length === 0) {
+            throw memoryError('MEMORY_ARGUMENT', `${field} must be a non-empty string`)
+          }
+          patch[field] = input[field].trim()
+        }
+      }
+      if (input.tags !== undefined) {
+        if (!Array.isArray(input.tags) || input.tags.length === 0) {
+          throw memoryError('MEMORY_ARGUMENT', 'tags must be a non-empty array')
+        }
+        patch.tags = input.tags.map((tag) => {
+          if (typeof tag !== 'string') throw memoryError('MEMORY_ARGUMENT', 'every tag must be a string')
+          return tag.trim()
+        })
+      }
+      const expected = expectedRevision(input)
+      if (expected !== undefined) patch.expectedRevision = expected
+      if (Object.keys(patch).length === 0 || (Object.keys(patch).length === 1 && expected !== undefined)) {
+        throw memoryError('MEMORY_ARGUMENT', 'nothing to update')
+      }
+      const updated = await store.updateFile(name, patch)
+      await this._reconcile(desc)
+      return {
+        ok: true,
+        root: desc.key,
+        scope: desc.scope,
+        file: name,
+        revision: updated.revision,
+        entry: updated,
+        usage: await store.usage(),
+      }
+    })
+  }
+
+  async lineDelete(rootKey, file, line, expectedRevisionInput) {
+    return this._guard('delete line', async () => {
+      const desc = await this._prepared(rootKey)
+      const name = validFile(file)
+      const index = typeof line === 'number'
+        ? line
+        : (typeof line === 'string' && /^\d+$/u.test(line.trim()) ? Number(line.trim()) : Number.NaN)
+      if (!Number.isInteger(index) || index < 0) {
+        throw memoryError('MEMORY_ARGUMENT', 'line must be a non-negative integer')
+      }
+      const store = this._targetStore(desc)
+      const expected = expectedRevisionInput === undefined || expectedRevisionInput === null || expectedRevisionInput === ''
+        ? undefined
+        : String(expectedRevisionInput)
+      const updated = await store.deleteLine(name, index, expected)
+      await this._reconcile(desc)
+      return {
+        ok: true,
+        root: desc.key,
+        scope: desc.scope,
+        file: name,
+        revision: updated.revision,
+        entry: updated,
+        usage: await store.usage(),
+      }
+    })
+  }
+
+  async discard(rootKey, file, expectedRevisionInput) {
+    return this._guard('discard file', async () => {
+      const desc = await this._prepared(rootKey)
+      const name = validFile(file)
+      if (isAlwaysOnFile(name)) {
+        throw memoryError('MEMORY_ARGUMENT', 'always-on rules cannot be discarded; delete rule lines instead')
+      }
+      const store = this._targetStore(desc)
+      const expected = expectedRevisionInput === undefined || expectedRevisionInput === null || expectedRevisionInput === ''
+        ? undefined
+        : String(expectedRevisionInput)
+      const updated = await store.setStatus(name, 'invalid', expected)
+      await this._reconcile(desc)
+      return {
+        ok: true,
+        root: desc.key,
+        scope: desc.scope,
+        file: name,
+        status: 'invalid',
+        revision: updated.revision,
+        entry: updated,
+        usage: await store.usage(),
+      }
+    })
+  }
+
+  async restore(rootKey, file, expectedRevisionInput) {
+    return this._guard('restore file', async () => {
+      const desc = await this._prepared(rootKey)
+      const name = validFile(file)
+      const store = this._targetStore(desc)
+      const expected = expectedRevisionInput === undefined || expectedRevisionInput === null || expectedRevisionInput === ''
+        ? undefined
+        : String(expectedRevisionInput)
+      const updated = await store.setStatus(name, 'active', expected)
+      await this._reconcile(desc)
+      return {
+        ok: true,
+        root: desc.key,
+        scope: desc.scope,
+        file: name,
+        status: 'active',
+        revision: updated.revision,
+        entry: updated,
+        usage: await store.usage(),
+      }
+    })
+  }
+
+  async deleteFile(rootKey, file) {
+    return this._guard('delete file', async () => {
+      const desc = await this._prepared(rootKey)
+      const name = validFile(file)
+      const store = this._targetStore(desc)
+      const moved = await store.deleteToTrash(name)
+      await this._reconcile(desc)
+      return {
+        ok: true,
+        root: desc.key,
+        scope: desc.scope,
+        file: name,
+        batch: moved.batch,
+        usage: await store.usage(),
+      }
+    })
+  }
+
+  /* ------------------------------------------------------------------- trash */
+
+  async listTrash(rootKey) {
+    return this._guard('list trash', async () => {
+      const desc = await this._prepared(rootKey)
+      const store = this._targetStore(desc)
+      return { ok: true, root: desc.key, scope: desc.scope, batches: await store.listTrash() }
+    })
+  }
+
+  async restoreTrash(rootKey, batch, file) {
+    return this._guard('restore from trash', async () => {
+      const desc = await this._prepared(rootKey)
+      const name = validFile(file)
+      if (typeof batch !== 'string' || batch.trim().length === 0) {
+        throw memoryError('MEMORY_ARGUMENT', 'batch is required')
+      }
+      const store = this._targetStore(desc)
+      const restored = await store.restoreTrash(batch.trim(), name)
+      await this._reconcile(desc)
+      let entry
+      try {
+        entry = await store.readFile(name)
+      } catch {
+        entry = undefined
+      }
+      return {
+        ok: true,
+        root: desc.key,
+        scope: desc.scope,
+        file: name,
+        batch: restored.batch ?? batch.trim(),
+        ...(entry === undefined ? {} : { revision: entry.revision, entry }),
+        usage: await store.usage(),
+      }
+    })
+  }
+
+  async emptyTrash(rootKey, batch) {
+    return this._guard('empty trash', async () => {
+      const desc = await this._prepared(rootKey)
+      const store = this._targetStore(desc)
+      const target = batch === undefined || batch === null || batch === '' ? undefined : batch
+      if (target !== undefined && typeof target !== 'string') {
+        throw memoryError('MEMORY_ARGUMENT', 'batch must be a string')
+      }
+      await store.emptyTrash(target)
+      const trash = await store.listTrash()
+      return {
+        ok: true,
+        root: desc.key,
+        scope: desc.scope,
+        trash,
+        batches: trash,
+        usage: await store.usage(),
+      }
+    })
+  }
+
+  /* ------------------------------------------------------------- graph/audit */
+
+  async graph(rootKey) {
+    return this._guard('graph', async () => {
+      const desc = await this._prepared(rootKey)
+      const entriesByScope = await this._entriesFor(desc)
+      const graph = buildGraph({ userEntries: entriesByScope.user, projectEntries: entriesByScope.project })
+      return { ok: true, root: desc.key, scope: desc.scope, graph }
+    })
+  }
+
+  async audit(rootKey) {
+    return this._guard('audit', async () => {
+      const desc = await this._prepared(rootKey)
+      const { audit } = await this._auditFor(desc)
+      return { ok: true, root: desc.key, scope: desc.scope, issues: audit.issues, counts: audit.counts }
+    })
+  }
+
+  /* ------------------------------------------------------------- maintenance */
+
+  async planMaintenance(rootKey) {
+    return this._guard('maintenance plan', async () => {
+      const desc = await this._prepared(rootKey)
+      const { roots, audit } = await this._auditFor(desc)
+      const limits = limitsFor(this.config)
+      const memories = []
+      for (const root of roots) {
+        for (const entry of root.entries) {
+          if (entry.valid === false) continue
+          if (entry.meta?.status !== 'active') continue
+          memories.push({ ...entry, scope: root.scope })
+        }
+      }
+      const prompt = buildMaintenancePrompt({ memories, audit, limits })
+      let proposals = []
+      let modelError
+      try {
+        const text = await this._requestModel(prompt)
+        const parsed = parseMaintenanceResponse(text)
+        proposals = Array.isArray(parsed.proposals) ? parsed.proposals : []
+        const parseErrors = Array.isArray(parsed.errors) ? parsed.errors : []
+        if (parseErrors.length > 0) {
+          modelError = parseErrors.map((error) => (typeof error === 'string' ? error : String(error?.message ?? JSON.stringify(error)))).join('; ')
+        }
+      } catch (error) {
+        modelError = error instanceof Error ? error.message : String(error)
+      }
+      this._prunePlans()
+      const planId = `plan-${Date.now().toString(36)}-${++this.planSeq}`
+      this.plans.set(planId, {
+        planId,
+        root: desc.key,
+        proposals,
+        createdAt: Date.now(),
+      })
+      return {
+        ok: true,
+        root: desc.key,
+        planId,
+        audit,
+        proposals,
+        ...(modelError === undefined ? {} : { modelError }),
+      }
+    })
+  }
+
+  async applyMaintenance(rootKey, planId, proposalIds) {
+    return this._guard('maintenance apply', async () => {
+      const desc = await this._prepared(rootKey)
+      this._prunePlans()
+      if (typeof planId !== 'string' || planId.length === 0) {
+        throw memoryError('MEMORY_ARGUMENT', 'planId is required')
+      }
+      const plan = this.plans.get(planId)
+      if (plan === undefined) {
+        throw memoryError('MEMORY_PLAN_NOT_FOUND', `unknown or expired maintenance plan: ${planId}`)
+      }
+      if (plan.root !== desc.key) {
+        throw memoryError('MEMORY_ARGUMENT', `plan ${planId} was created for root ${plan.root}, not ${desc.key}`)
+      }
+      if (!Array.isArray(proposalIds)) {
+        throw memoryError('MEMORY_ARGUMENT', 'proposalIds must be an explicit array of proposal ids')
+      }
+      const wanted = new Set(proposalIds.map(String))
+      const selected = plan.proposals.filter((proposal) => wanted.has(String(proposal.id)))
+      if (wanted.size > 0 && selected.length === 0) {
+        throw memoryError('MEMORY_ARGUMENT', 'none of the requested proposals belong to this plan')
+      }
+      if (selected.length === 0) {
+        return { ok: true, root: desc.key, planId, applied: [], skipped: [], errors: [], backups: [] }
+      }
+
+      const backups = []
+      try {
+        for (const target of this._targets(desc)) {
+          const dir = await target.store.backup('maintenance')
+          backups.push({ scope: target.scope, rootDir: target.rootDir, dir })
+        }
+      } catch (error) {
+        throw memoryError('MEMORY_BACKUP_FAILED', `maintenance backup failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+
+      const stores = { userStore: desc.userStore, projectStore: desc.projectStore }
+      const applied = []
+      const skipped = []
+      const errors = []
+      for (const proposal of selected) {
+        let result
+        try {
+          result = await applyProposal(proposal, stores)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          if (typeof error?.code !== 'string' || !error.code.startsWith('MEMORY_')) {
+            this.logger?.warn?.(`dsh-memory: apply proposal ${proposal.id} failed: ${message}`)
+          }
+          result = { ok: false, error: message }
+        }
+        if (result?.ok === true) {
+          applied.push({ id: proposal.id, kind: proposal.kind, detail: result.applied ?? null })
+        } else if (result?.skipped !== undefined) {
+          skipped.push({
+            id: proposal.id,
+            kind: proposal.kind,
+            reason: result.skipped?.reason ?? 'stale',
+            detail: result.skipped ?? null,
+          })
+        } else {
+          const rolledBack = typeof result?.rolledBack === 'boolean' ? result.rolledBack : undefined
+          const rollbackError = typeof result?.rollbackError === 'string' ? result.rollbackError : undefined
+          const remaining = Array.isArray(result?.remaining) && result.remaining.length > 0
+            ? result.remaining
+            : undefined
+          let message = typeof result?.error === 'string' ? result.error : 'apply failed'
+          if (rolledBack === false) {
+            message += `; rollback failed${rollbackError === undefined ? '' : `: ${rollbackError}`}${remaining === undefined ? '' : `; remaining: ${remaining.join(', ')}`}`
+          } else if (rollbackError !== undefined) {
+            message += `; rollback failed: ${rollbackError}`
+          } else if (rolledBack === true) {
+            message += ' (changes rolled back)'
+          }
+          errors.push({
+            id: proposal.id,
+            kind: proposal.kind,
+            error: message,
+            ...(rolledBack === undefined ? {} : { rolledBack }),
+            ...(rollbackError === undefined ? {} : { rollbackError }),
+            ...(remaining === undefined ? {} : { remaining }),
+          })
+        }
+      }
+
+      for (const target of this._targets(desc)) {
+        try {
+          await target.store.reconcileIndex()
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          this.logger?.warn?.(`dsh-memory: index rebuild after maintenance failed for ${target.scope}: ${message}`)
+          errors.push({ id: null, kind: 'reconcile', scope: target.scope, error: message })
+        }
+        try {
+          await this.registry.refreshForRoot(target.rootDir)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          this.logger?.warn?.(`dsh-memory: prompt cache refresh after maintenance failed for ${target.scope}: ${message}`)
+        }
+      }
+      return {
+        ok: true,
+        root: desc.key,
+        planId,
+        applied,
+        skipped,
+        errors,
+        backups,
+      }
+    })
+  }
+
+  /* --------------------------------------------------------------- internals */
+
+  async _guard(label, task) {
+    try {
+      return await task()
+    } catch (error) {
+      const code = typeof error?.code === 'string' ? error.code : undefined
+      if (code !== undefined && code.startsWith('MEMORY_')) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error), code }
+      }
+      this.logger?.warn?.(`dsh-memory: ${label} failed: ${error instanceof Error ? error.message : String(error)}`)
+      throw error
+    }
+  }
+
+  _workspaceRegistry() {
+    try {
+      return this.getWorkspaceRegistry()
+    } catch {
+      return undefined
+    }
+  }
+
+  _resolveRoot(rootKey) {
+    if (typeof rootKey !== 'string' || rootKey.trim().length === 0) {
+      throw memoryError('MEMORY_ARGUMENT', 'root is required')
+    }
+    const key = rootKey.trim()
+    if (key === 'user') {
+      return {
+        key: 'user',
+        scope: 'user',
+        rootDir: this.registry.userRootDir,
+        projectRootDir: undefined,
+        userRootDir: this.registry.userRootDir,
+        cwd: undefined,
+        label: 'User',
+        userStore: new MemoryStore({ rootDir: this.registry.userRootDir, scope: 'user' }),
+        projectStore: undefined,
+      }
+    }
+    if (key.startsWith('session:')) {
+      const sessionId = key.slice('session:'.length)
+      const context = this.registry.get(sessionId)
+      if (context === undefined) {
+        throw memoryError('MEMORY_UNKNOWN_ROOT', `unknown session root: ${sessionId}`)
+      }
+      return this._projectDesc(key, context.rootDir, context.workspaceId, context.cwd, `Session ${sessionId}`)
+    }
+    if (key.startsWith('project:')) {
+      const workspaceId = key.slice('project:'.length)
+      const workspaceRegistry = this._workspaceRegistry()
+      let workspace
+      try {
+        workspace = workspaceRegistry?.get?.(workspaceId)
+      } catch {
+        workspace = undefined
+      }
+      if (workspace === undefined) {
+        try {
+          const list = workspaceRegistry?.list?.()
+          workspace = Array.isArray(list) ? list.find((candidate) => candidate?.id === workspaceId) : undefined
+        } catch {
+          workspace = undefined
+        }
+      }
+      if (workspace !== undefined && typeof workspace.path === 'string' && workspace.path.length > 0) {
+        const workspacePath = workspace.path
+        const rootDir = resolveProjectMemoryRoot({
+          storageRoot: this.registry.storageRoot,
+          workspacePath,
+          workspaceId,
+        })
+        return this._projectDesc(key, rootDir, workspaceId, workspacePath, workspace.title || basename(workspacePath) || workspaceId)
+      }
+      const existing = this.registry.listContexts().find(({ context }) => context.workspaceId === workspaceId)
+      if (existing !== undefined) {
+        return this._projectDesc(key, existing.context.rootDir, workspaceId, existing.context.cwd, basename(existing.context.cwd) || `Project ${workspaceId}`)
+      }
+      throw memoryError('MEMORY_UNKNOWN_ROOT', `unknown workspace root: ${workspaceId}`)
+    }
+    throw memoryError('MEMORY_UNKNOWN_ROOT', `unknown memory root: ${key}`)
+  }
+
+  _projectDesc(key, projectRootDir, workspaceId, cwd, label) {
+    const userRootDir = this.registry.userRootDir
+    return {
+      key,
+      scope: 'project',
+      rootDir: projectRootDir,
+      projectRootDir,
+      userRootDir,
+      cwd,
+      workspaceId,
+      label,
+      projectStore: new MemoryStore({ rootDir: projectRootDir, scope: 'project' }),
+      userStore: new MemoryStore({ rootDir: userRootDir, scope: 'user' }),
+    }
+  }
+
+  async _prepared(rootKey) {
+    const desc = this._resolveRoot(rootKey)
+    for (const target of this._targets(desc)) {
+      await target.store.ensureRoot()
+    }
+    return desc
+  }
+
+  _targets(desc) {
+    const targets = []
+    if (desc.userStore !== undefined) {
+      targets.push({ scope: 'user', store: desc.userStore, rootDir: desc.userRootDir })
+    }
+    if (desc.projectStore !== undefined) {
+      targets.push({ scope: 'project', store: desc.projectStore, rootDir: desc.projectRootDir, workspacePath: desc.cwd })
+    }
+    return targets
+  }
+
+  _targetStore(desc) {
+    if (desc.scope === 'user') {
+      if (desc.userStore === undefined) throw memoryError('MEMORY_ARGUMENT', 'user memory is not available')
+      return desc.userStore
+    }
+    return desc.projectStore
+  }
+
+  async _entriesFor(desc) {
+    const [user, project] = await Promise.all([
+      desc.userStore === undefined ? Promise.resolve([]) : desc.userStore.listEntries({ includeInvalid: true }),
+      desc.projectStore === undefined ? Promise.resolve([]) : desc.projectStore.listEntries({ includeInvalid: true }),
+    ])
+    return { user, project }
+  }
+
+  async _reconcile(desc) {
+    for (const target of this._targets(desc)) {
+      await target.store.reconcileIndex()
+    }
+    for (const target of this._targets(desc)) {
+      await this.registry.refreshForRoot(target.rootDir)
+    }
+  }
+
+  async _mergedIndexUsage(desc, selectedStore, selectedUsage) {
+    let lines = 0
+    let chars = 0
+    for (const store of [desc.userStore, desc.projectStore]) {
+      if (store === undefined) continue
+      const usage = store === selectedStore ? selectedUsage : await store.usage()
+      lines += usage.index?.lines ?? 0
+      chars += usage.index?.chars ?? 0
+    }
+    return { lines, chars }
+  }
+
+  _knownWorkspacePaths(desc) {
+    const paths = new Set()
+    if (typeof desc.cwd === 'string' && desc.cwd.length > 0) paths.add(desc.cwd)
+    for (const { context } of this.registry.listContexts()) {
+      if (typeof context.cwd === 'string' && context.cwd.length > 0) paths.add(context.cwd)
+    }
+    if (typeof this.registry.knownWorkingPaths === 'function') {
+      for (const path of this.registry.knownWorkingPaths()) {
+        if (typeof path === 'string' && path.length > 0) paths.add(path)
+      }
+    }
+    const workspaceRegistry = this._workspaceRegistry()
+    try {
+      for (const workspace of workspaceRegistry?.list?.() ?? []) {
+        if (typeof workspace?.path === 'string' && workspace.path.length > 0) paths.add(workspace.path)
+      }
+    } catch {
+      /* a missing workspace registry contributes no extra paths */
+    }
+    return [...paths]
+  }
+
+  async _auditFor(desc) {
+    const limits = limitsFor(this.config)
+    const roots = []
+    for (const target of this._targets(desc)) {
+      const [entries, indexText, usage] = await Promise.all([
+        target.store.listEntries({ includeInvalid: true }),
+        target.store.readIndex().catch(() => ''),
+        target.store.usage(),
+      ])
+      roots.push({
+        scope: target.scope,
+        rootDir: target.rootDir,
+        ...(target.scope === 'project' && typeof desc.cwd === 'string' ? { workspacePath: desc.cwd } : {}),
+        entries,
+        indexText: typeof indexText === 'string' ? indexText : '',
+        usage,
+      })
+    }
+    const workspacePaths = this._knownWorkspacePaths(desc)
+    const cwd = typeof desc.cwd === 'string' && desc.cwd.length > 0 ? desc.cwd : workspacePaths[0]
+    const audit = auditMemory({ roots, limits, cwd, workspacePaths })
+    return { roots, audit }
+  }
+
+  _prunePlans() {
+    const now = Date.now()
+    for (const [id, plan] of this.plans) {
+      if (now - plan.createdAt > PLAN_TTL_MS) this.plans.delete(id)
+    }
+    while (this.plans.size > MAX_PLANS) {
+      const oldest = [...this.plans.entries()].sort((a, b) => a[1].createdAt - b[1].createdAt)[0]
+      if (oldest === undefined) break
+      this.plans.delete(oldest[0])
+    }
+  }
+
+  async _requestModel(prompt) {
+    const llm = this.llm
+    if (llm === undefined || llm === null || typeof llm.stream !== 'function') {
+      throw memoryError('MEMORY_MODEL_UNAVAILABLE', 'the llm service is not available')
+    }
+    let selection
+    try {
+      selection = typeof this.agentDefaultModel?.currentSelection === 'function'
+        ? this.agentDefaultModel.currentSelection()
+        : undefined
+    } catch {
+      selection = undefined
+    }
+    const provider = typeof selection?.provider === 'string' && selection.provider.length > 0 ? selection.provider : undefined
+    const configuredModel = typeof this.config.maintenanceModel === 'string' ? this.config.maintenanceModel.trim() : ''
+    const model = configuredModel.length > 0
+      ? configuredModel
+      : (typeof selection?.model === 'string' && selection.model.length > 0 ? selection.model : undefined)
+    if (provider === undefined || model === undefined) {
+      throw memoryError('MEMORY_MODEL_UNAVAILABLE', 'no provider/model route is available; configure a default model or maintenanceModel')
+    }
+    const options = {
+      provider,
+      model,
+      system: prompt.system,
+      messages: [{
+        role: 'user',
+        content: [{ type: 'text', text: prompt.user }],
+      }],
+    }
+    let text = ''
+    let failure
+    try {
+      for await (const chunk of llm.stream(options)) {
+        if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
+          text += chunk.text
+          continue
+        }
+        if (chunk?.type === 'finish') {
+          const kind = finishKind(chunk.reason)
+          if (kind === 'error' || kind === 'aborted') failure = describeFinish(chunk.reason)
+          break
+        }
+      }
+    } catch (error) {
+      if (error?.name === 'AbortError') throw memoryError('MEMORY_MODEL_FAILED', 'the model call was aborted')
+      throw memoryError('MEMORY_MODEL_FAILED', error instanceof Error ? error.message : String(error))
+    }
+    if (failure !== undefined) throw memoryError('MEMORY_MODEL_FAILED', failure)
+    return text
+  }
+}
+
+function validFile(value) {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw memoryError('MEMORY_ARGUMENT', 'file is required')
+  }
+  const file = value.trim()
+  if (!isSafeMemoryFile(file)) {
+    throw memoryError('MEMORY_ARGUMENT', 'file must be a bare .md memory file name, not MEMORY.md')
+  }
+  return file
+}
+
+function expectedRevision(input) {
+  const value = input?.expectedRevision ?? input?.expected_revision
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string') throw memoryError('MEMORY_ARGUMENT', 'expectedRevision must be a string')
+  const trimmed = value.trim()
+  return trimmed.length === 0 ? undefined : trimmed
+}
+
+function finishKind(reason) {
+  if (typeof reason === 'string') return reason
+  if (reason !== null && typeof reason === 'object' && typeof reason.kind === 'string') return reason.kind
+  return undefined
+}
+
+function describeFinish(reason) {
+  if (typeof reason === 'string') return reason
+  if (reason === null || typeof reason !== 'object') return 'unknown finish reason'
+  const failure = reason.failure
+  const code = typeof failure?.code === 'string' ? failure.code : undefined
+  const message = typeof failure?.message === 'string' ? failure.message.trim() : undefined
+  if (message === undefined || message.length === 0 || message === code) return code ?? 'unknown finish reason'
+  return code === undefined ? message : `${code}: ${message}`
+}
+
+// Re-exported for callers that want to verify the always-on constant without
+// reaching into core constants.
+export { ALWAYS_ON_FILE, isAlwaysOnFile }

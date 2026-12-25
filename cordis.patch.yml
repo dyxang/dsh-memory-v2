@@ -1,0 +1,18 @@
+- insert:
+    - id: dsh-memory
+      name: '@dyxang/dsh-memory-v2'
+      config:
+        enabled: true
+        storageRoot: ''
+        injectRules: true
+        injectIndex: true
+        allowMemoryWrites: true
+        maintenanceModel: ''
+        alwaysOnUserLines: 40
+        alwaysOnUserChars: 4000
+        alwaysOnProjectLines: 20
+        alwaysOnProjectChars: 1600
+        indexLines: 200
+        indexChars: 25000
+        bodyChars: 2000
+        maxActivePerScope: 100

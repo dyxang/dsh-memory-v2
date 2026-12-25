@@ -1,0 +1,62 @@
+{
+  "name": "@dyxang/dsh-memory-v2",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "File-based long-term memory for DeepSeek Harness agents: Markdown memories, always-on rules, an on-demand index, and a settings page for browsing, editing, and manual maintenance.",
+  "license": "MIT",
+  "author": "Dyxang",
+  "homepage": "https://github.com/dyxang/dsh-memory-v2",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dyxang/dsh-memory-v2.git"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "memory",
+    "agent-memory"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "src",
+    "host",
+    "locale",
+    "icon.svg",
+    "README.md",
+    "README.zh.md",
+    "docs"
+  ],
+  "icon": "./icon.svg",
+  "meta": {
+    "title": "Memory",
+    "description": "File-based long-term memory with always-on rules, an on-demand index, a settings page, and manual maintenance."
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Memory",
+    "description": "File-based long-term memory for DeepSeek Harness agents. Each memory is one Markdown file with top-level frontmatter; every prompt receives the always-on rule layers and the on-demand MEMORY.md index, and the model reads full bodies on demand with the memory tool. Open Settings → Memory to browse and filter roots, inspect details, delete individual body lines or always-on rules, edit metadata and body, discard, restore, delete to trash, view the inline tag/link/supersedes graph, run the structural audit, generate and apply maintenance proposals, and manage the trash. Maintenance is manual: only generating proposals calls the model, proposals change files only after you select and confirm them, and the model can only discard a memory (status: invalid), never delete it. Disable the old @dyxang/dsh-memory plugin before enabling this one so two memory layers do not inject at once."
+  }
+}
