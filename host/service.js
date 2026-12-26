@@ -14,7 +14,7 @@ import { resolveProjectMemoryRoot } from '../src/paths.js'
 import { MemoryStore } from '../src/store.js'
 import { buildGraph, buildGraphView, neighborsFor } from '../src/graph.js'
 import { auditMemory } from '../src/audit.js'
-import { buildMaintenancePrompt, parseMaintenanceResponse } from '../src/prompt.js'
+import { buildMaintenancePrompt, buildMaintenanceRepairPrompt, parseMaintenanceResponse } from '../src/prompt.js'
 import { applyProposal } from '../src/maintenance.js'
 import { isAlwaysOnFile, isSafeMemoryFile } from '../src/paths.js'
 import { ALWAYS_ON_FILE } from '../src/constants.js'
@@ -438,34 +438,56 @@ export class MemoryService {
       let modelError
       let model
       let emptyReason
+      let modelAttempts = 0
       if (memories.length === 0) {
         emptyReason = 'no-memories'
       } else {
         try {
-          const text = await this._requestModel(prompt, (route) => {
-            model = {
-              provider: route.provider,
-              model: route.model,
-              ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
-              source: route.source,
+          const requestModel = async (callPrompt) => {
+            modelAttempts += 1
+            return this._requestModel(callPrompt, (route) => {
+              model = {
+                provider: route.provider,
+                model: route.model,
+                ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
+                source: route.source,
+                attempts: modelAttempts,
+              }
+            })
+          }
+          const parseText = (text) => {
+            const parsed = parseMaintenanceResponse(text)
+            return {
+              parsed,
+              errors: Array.isArray(parsed.errors) ? parsed.errors : [],
+              count: Array.isArray(parsed.proposals) ? parsed.proposals.length : 0,
             }
-          })
-          const parsed = parseMaintenanceResponse(text)
-          proposals = (Array.isArray(parsed.proposals) ? parsed.proposals : []).map((proposal) => ({
+          }
+          let text = await requestModel(prompt)
+          let outcome = parseText(text)
+          // A response that produces no usable proposal is retried once with
+          // the validation errors and the rejected JSON, so a formatting slip
+          // does not force the user to rerun maintenance by hand.
+          if (outcome.count === 0 && outcome.errors.length > 0) {
+            const repairPrompt = buildMaintenanceRepairPrompt({ prompt, response: text, errors: outcome.errors })
+            text = await requestModel(repairPrompt)
+            outcome = parseText(text)
+          }
+          proposals = (Array.isArray(outcome.parsed.proposals) ? outcome.parsed.proposals : []).map((proposal) => ({
             ...proposal,
             targets: (Array.isArray(proposal.targets) ? proposal.targets : []).map((target) => ({
               ...target,
               revision: revisions.get(`${target.scope}:${target.file}`) ?? '',
             })),
           }))
-          const parseErrors = Array.isArray(parsed.errors) ? parsed.errors : []
-          if (parseErrors.length > 0) {
-            modelError = parseErrors.map((error) => (typeof error === 'string' ? error : String(error?.message ?? JSON.stringify(error)))).join('; ')
+          if (outcome.errors.length > 0) {
+            modelError = outcome.errors.map((error) => (typeof error === 'string' ? error : String(error?.message ?? JSON.stringify(error)))).join('; ')
           }
           if (proposals.length === 0) {
             emptyReason = modelError === undefined ? 'model-empty' : 'model-error'
           }
         } catch (error) {
+          if (model !== undefined) model = { ...model, attempts: modelAttempts }
           modelError = error instanceof Error ? error.message : String(error)
           emptyReason = 'model-error'
         }

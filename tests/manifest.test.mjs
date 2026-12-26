@@ -399,7 +399,9 @@ test('maintenance proposal UI reports reviewed scope, model route, and empty-res
   assert.ok(source.includes('model: payload.model ?? null'));
   assert.ok(source.includes('emptyReason: payload.emptyReason ?? null'));
   assert.ok(source.includes("tr('maint.plan.reviewed'"));
-  assert.ok(source.includes("tr('maint.plan.modelUsed'"));
+  assert.ok(source.includes("'maint.plan.modelUsed'"));
+  assert.ok(source.includes("'maint.plan.modelRetried'"));
+  assert.ok(source.includes('planModelRetried ?'));
   assert.ok(source.includes("'maint.plan.empty.noMemories'"));
   assert.ok(source.includes("'maint.plan.empty.modelError'"));
   assert.ok(source.includes("'maint.plan.empty.modelEmpty'"));

@@ -124,7 +124,8 @@
 - `buildMemoryContent()` → 简短英文策略段：scope、always-on/on-file、关联方式、不要直接改文件、预算由工具强制；不含根路径、预算数字、frontmatter 字段清单或动作列表。
 - `buildMaintenancePrompt({ memories, audit, limits })` → `{ system, user }`；要求模型只输出 JSON：`{ "proposals": [{ id, kind, scope, targets: [{ file, scope }], rationale, changes }] }`，`kind` ∈ `update | retag | link | merge | discard | delete | move-scope`；`changes` 可含 `title/description/tags/body/toScope`；只基于给定记忆，不编造事实。
   - 整理输入只包含 active 的 on-file 记忆，字段只有 scope、file、title、description、type、tags、body；不包含 revision、created、updated、status。常驻文件不进入整理提案。
-- `parseMaintenanceResponse(text)` → 容错提取第一个 JSON 对象并校验 `proposals` 数组，返回 `{ proposals, errors }`；解析失败返回 `proposals: []` 与错误。
+- `parseMaintenanceResponse(text)` → 容错提取第一个 JSON 对象并校验 `proposals` 数组，返回 `{ proposals, errors }`；解析前把顶层 `title/description/tags/body/toScope` 或 `changes.frontmatter` 里的 `title/description/tags` 归一到 `changes`，再按严格字段规则校验；解析失败返回 `proposals: []` 与错误。
+- `buildMaintenanceRepairPrompt({ prompt, response, errors })` → `{ system, user }`；把原始维护提示、被拒绝的模型响应和校验错误拼成修复调用输入；只在首次响应没有任何有效提案且存在校验错误时由宿主调用一次。
 
 ### `src/maintenance.js`
 
@@ -194,7 +195,7 @@
   - `GET /memory/maintenance/model` → `{ ok, preference, deployment, effective, preferenceError?, deploymentError?, effectiveError? }`，`effective.source` 为 `preference | preference-default | deployment | dsh-default`
   - `POST /memory/maintenance/model`：支持 `{ clear: true }`、`{ mode: 'default' }` 或 `{ mode: 'route', provider, model, reasoningEffort? }`，保存前校验路由与档位，响应同上
   - `GET /memory/models?provider=&model=`：无 provider 返回 `{ providers }`；只有 provider 返回 `{ models }`；两者都有返回 `{ model }`（含 `id`、`name`、`efforts`、`defaultEffort`）
-  - `POST /memory/maintenance/plan` `{ root }` → `{ ok, planId, audit, reviewed, proposals, model?, emptyReason?, modelError? }`；模型路由由 `host/model-settings.js` 在每次调用前重新解析：用户偏好（`<storageRoot>/preferences.json`）> 插件部署配置（`maintenanceProvider` + `maintenanceModel` + 可选 `maintenanceReasoningEffort`）> DSH 默认模型；所选路由失效时不静默回退，直接写入 `modelError`。`reviewed` 是 `{ memories, auditIssues, errors, warnings }`；没有 active on-file 记忆时跳过模型调用并返回 `emptyReason: "no-memories"`；模型调用成功但返回空提案时返回 `emptyReason: "model-empty"`；调用或解析失败时返回 `emptyReason: "model-error"`；`model` 是本次路由的 `{ provider, model, reasoningEffort?, source }`。`targets` 的 revision 由宿主按 `scope:file` 绑定到计划内部的隐藏快照，响应中的 `proposals[].targets` 不含 revision。计划保存在内存 Map（带时间戳），不自动应用。
+  - `POST /memory/maintenance/plan` `{ root }` → `{ ok, planId, audit, reviewed, proposals, model?, emptyReason?, modelError? }`；模型路由由 `host/model-settings.js` 在每次调用前重新解析：用户偏好（`<storageRoot>/preferences.json`）> 插件部署配置（`maintenanceProvider` + `maintenanceModel` + 可选 `maintenanceReasoningEffort`）> DSH 默认模型；所选路由失效时不静默回退，直接写入 `modelError`。`reviewed` 是 `{ memories, auditIssues, errors, warnings }`；没有 active on-file 记忆时跳过模型调用并返回 `emptyReason: "no-memories"`；首次响应没有任何有效提案且存在校验错误时，会带上原始响应和校验错误自动重试一次；重试后仍无有效提案时返回 `emptyReason: "model-error"`，模型成功返回空提案时返回 `emptyReason: "model-empty"`；`model` 是本次路由的 `{ provider, model, reasoningEffort?, source, attempts }`，`attempts` 是本计划实际尝试的模型调用次数（1 或 2）。`targets` 的 revision 由宿主按 `scope:file` 绑定到计划内部的隐藏快照，响应中的 `proposals[].targets` 不含 revision。计划保存在内存 Map（带时间戳），不自动应用。
   - `POST /memory/maintenance/apply` `{ root, planId, proposalIds }` → 先备份相关根，再逐条 `applyProposal`，重建索引、清缓存，返回 `{ ok, applied, skipped, errors }`。
 - HTTP 响应：成功 200 `{ ok: true, ... }`；业务失败 200 `{ ok: false, error, code? }`；非法方法 405；服务器异常 500 并 `logger.warn`。
 

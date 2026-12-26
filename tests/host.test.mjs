@@ -130,6 +130,19 @@ function fakeModelLlm() {
   return llm
 }
 
+function sequenceModelLlm(responses) {
+  const llm = fakeModelLlm()
+  llm.calls = []
+  llm.responses = [...responses]
+  llm.stream = async function* (options) {
+    llm.calls.push(options)
+    const response = llm.responses.shift() ?? '{"proposals":[]}'
+    yield { type: 'text-delta', text: typeof response === 'string' ? response : JSON.stringify(response) }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+  return llm
+}
+
 /* ------------------------------------------------------------------ tool */
 
 test('memory tool: add, list, read, update, search, discard, audit roundtrip', async (t) => {
@@ -818,6 +831,7 @@ test('service: maintenance plan uses the configured route and reasoning effort',
     model: 'maintenance-model',
     reasoningEffort: 'high',
     source: 'deployment',
+    attempts: 1,
   })
   assert.equal(calls.length, 1)
   assert.equal(calls[0].provider, 'provider-a')
@@ -844,6 +858,107 @@ test('service: maintenance plan uses the configured route and reasoning effort',
   assert.match(failed.modelError, /PI_AI_ERROR/u)
   assert.equal(failed.emptyReason, 'model-error')
   assert.equal(failed.model.provider, 'provider-a')
+})
+
+test('service: maintenance retries once with the validation error and keeps the repaired proposal', async (t) => {
+  const env = await makeEnv(t, { maintenanceProvider: 'provider-a', maintenanceModel: 'model-a' })
+  await seedForRoutes(env)
+  const target = [{ file: 'price-rule.md', scope: 'project' }]
+  const invalid = JSON.stringify({
+    proposals: [{ kind: 'update', scope: 'project', targets: target, rationale: 'improve', changes: {} }],
+  })
+  const valid = JSON.stringify({
+    proposals: [{
+      kind: 'update',
+      scope: 'project',
+      targets: target,
+      rationale: 'improve',
+      changes: { description: '整理后的描述' },
+    }],
+  })
+  const llm = sequenceModelLlm([invalid, valid])
+  env.service.setLlm({
+    llm,
+    agentDefaultModel: { currentSelection: () => ({ provider: 'provider-a', model: 'default-model' }) },
+  })
+
+  const plan = await env.service.planMaintenance('project:ws1')
+  assert.equal(plan.ok, true, JSON.stringify(plan))
+  assert.equal(plan.proposals.length, 1)
+  assert.equal(plan.proposals[0].changes.description, '整理后的描述')
+  assert.equal(plan.modelError, undefined)
+  assert.equal(plan.emptyReason, undefined)
+  assert.equal(plan.model.attempts, 2)
+  assert.equal(llm.calls.length, 2)
+  assert.equal(llm.calls[1].system, llm.calls[0].system)
+  const repairPrompt = llm.calls[1].messages[0].content[0].text
+  assert.ok(repairPrompt.includes(invalid), 'the repair call carries the invalid response')
+  assert.ok(repairPrompt.includes('requires at least one of title, description, tags, body'))
+  assert.ok(repairPrompt.includes('price-rule.md'), 'the repair call keeps the original memory context')
+})
+
+test('service: maintenance reports the second validation error when the repair also fails', async (t) => {
+  const env = await makeEnv(t, { maintenanceProvider: 'provider-a', maintenanceModel: 'model-a' })
+  await seedForRoutes(env)
+  const invalid = JSON.stringify({
+    proposals: [{
+      kind: 'update',
+      scope: 'project',
+      targets: [{ file: 'price-rule.md', scope: 'project' }],
+      rationale: 'improve',
+      changes: {},
+    }],
+  })
+  const llm = sequenceModelLlm([invalid, invalid])
+  env.service.setLlm({
+    llm,
+    agentDefaultModel: { currentSelection: () => ({ provider: 'provider-a', model: 'default-model' }) },
+  })
+
+  const plan = await env.service.planMaintenance('project:ws1')
+  assert.equal(plan.ok, true, JSON.stringify(plan))
+  assert.deepEqual(plan.proposals, [])
+  assert.match(plan.modelError, /requires at least one of title, description, tags, body/u)
+  assert.equal(plan.emptyReason, 'model-error')
+  assert.equal(plan.model.attempts, 2)
+  assert.equal(llm.calls.length, 2)
+})
+
+test('service: maintenance keeps usable proposals without an extra model call', async (t) => {
+  const env = await makeEnv(t, { maintenanceProvider: 'provider-a', maintenanceModel: 'model-a' })
+  await seedForRoutes(env)
+  const response = JSON.stringify({
+    proposals: [
+      {
+        kind: 'update',
+        scope: 'project',
+        targets: [{ file: 'price-rule.md', scope: 'project' }],
+        rationale: 'invalid update',
+        changes: {},
+      },
+      {
+        kind: 'update',
+        scope: 'project',
+        targets: [{ file: 'price-rule.md', scope: 'project' }],
+        rationale: 'valid update',
+        changes: { description: '整理后的描述' },
+      },
+    ],
+  })
+  const llm = sequenceModelLlm([response])
+  env.service.setLlm({
+    llm,
+    agentDefaultModel: { currentSelection: () => ({ provider: 'provider-a', model: 'default-model' }) },
+  })
+
+  const plan = await env.service.planMaintenance('project:ws1')
+  assert.equal(plan.ok, true, JSON.stringify(plan))
+  assert.equal(plan.proposals.length, 1)
+  assert.equal(plan.proposals[0].rationale, 'valid update')
+  assert.match(plan.modelError, /requires at least one of title, description, tags, body/u)
+  assert.equal(plan.emptyReason, undefined)
+  assert.equal(plan.model.attempts, 1)
+  assert.equal(llm.calls.length, 1, 'a usable proposal must not trigger the repair call')
 })
 
 test('service: maintenance skips the model when there are no active memories to review', async (t) => {

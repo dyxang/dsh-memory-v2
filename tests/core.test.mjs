@@ -52,6 +52,7 @@ import { formatAgentPromptView } from '../src/agent-view.js';
 import {
   buildMemoryContent,
   buildMaintenancePrompt,
+  buildMaintenanceRepairPrompt,
   parseMaintenanceResponse,
 } from '../src/prompt.js';
 import { applyProposal, normalizeProposal } from '../src/maintenance.js';
@@ -2002,6 +2003,57 @@ test('prompt: parseMaintenanceResponse tolerates prose and fences and validates 
   );
   assert.deepEqual(badScope.proposals, []);
   assert.ok(badScope.errors[0].includes('scope'));
+});
+
+test('prompt: parseMaintenanceResponse accepts common edit-field placements', () => {
+  const topLevel = parseMaintenanceResponse(JSON.stringify({
+    proposals: [{
+      kind: 'update',
+      targets: [{ file: 'a.md', scope: 'project' }],
+      rationale: 'top-level title',
+      title: 'New title',
+      tags: ['a'],
+    }],
+  }));
+  assert.deepEqual(topLevel.errors, []);
+  assert.deepEqual(topLevel.proposals[0].changes, { title: 'New title', tags: ['a'] });
+
+  const nested = parseMaintenanceResponse(JSON.stringify({
+    proposals: [{
+      kind: 'retag',
+      targets: [{ file: 'b.md', scope: 'project' }],
+      changes: { frontmatter: { title: 'Nested', tags: ['b'] } },
+    }],
+  }));
+  assert.deepEqual(nested.errors, []);
+  assert.deepEqual(nested.proposals[0].changes, { title: 'Nested', tags: ['b'] });
+
+  const mixed = parseMaintenanceResponse(JSON.stringify({
+    proposals: [{
+      kind: 'update',
+      targets: [{ file: 'c.md', scope: 'project' }],
+      changes: { description: 'from changes' },
+      description: 'from top level',
+      body: 'body',
+    }],
+  }));
+  assert.deepEqual(mixed.errors, []);
+  assert.deepEqual(mixed.proposals[0].changes, { description: 'from changes', body: 'body' });
+});
+
+test('prompt: buildMaintenanceRepairPrompt carries the original context, response and errors', () => {
+  const prompt = { system: 'SYSTEM', user: 'USER' };
+  const repair = buildMaintenanceRepairPrompt({
+    prompt,
+    response: '{"proposals":[{"kind":"update"}]}',
+    errors: ['proposals[0]: update requires at least one of title, description, tags, body'],
+  });
+  assert.equal(repair.system, 'SYSTEM');
+  assert.ok(repair.user.startsWith('USER'));
+  assert.ok(repair.user.includes('## Previous response (invalid proposal output)'));
+  assert.ok(repair.user.includes('{"proposals":[{"kind":"update"}]}'));
+  assert.ok(repair.user.includes('proposals[0]: update requires at least one of title, description, tags, body'));
+  assert.ok(repair.user.includes('Return a corrected JSON object'));
 });
 
 // ---------------------------------------------------------------------------

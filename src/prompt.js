@@ -5,6 +5,8 @@ import { isTag } from './format.js';
 import { isSafeMemoryFile } from './paths.js';
 
 const PROPOSAL_KINDS = ['update', 'retag', 'link', 'merge', 'discard', 'delete', 'move-scope'];
+const EDIT_FIELDS = ['title', 'description', 'tags', 'body', 'toScope'];
+const FRONTMATTER_EDIT_FIELDS = ['title', 'description', 'tags'];
 
 function mergeLimits(limits) {
   return {
@@ -79,14 +81,15 @@ export function buildMaintenancePrompt({ memories, audit, limits = DEFAULT_LIMIT
     'You are a memory maintenance reviewer. Review the supplied long-term memories and propose minimal, concrete edits. Base every proposal only on the supplied memories and audit issues; never invent facts or use outside knowledge.',
     '',
     'Return ONLY one JSON object, with no prose and no Markdown code fences, in exactly this shape:',
-    '{"proposals":[{"id":"p1","kind":"update","scope":"project","targets":[{"file":"name.md","scope":"project"}],"rationale":"...","changes":{"title":"...","description":"...","tags":["..."],"body":"...","toScope":"user"}}]}',
+    '{"proposals":[{"id":"p1","kind":"update","scope":"project","targets":[{"file":"name.md","scope":"project"}],"rationale":"...","changes":{"title":"..."}}]}',
     '',
     'Rules:',
     '- `proposals` is an array; use an empty array when nothing should change. The host assigns stable ids `p1`, `p2`, ... in order.',
     '- `kind` is one of: `update`, `retag`, `link`, `merge`, `discard`, `delete`, `move-scope`.',
     '- `targets` names the exact `file` and `scope` of every memory you touch; `targets[0]` is the primary target.',
-    '- `changes` may contain only `title`, `description`, `tags`, `body`, `toScope`.',
+    '- `changes` may contain only `title`, `description`, `tags`, `body`, `toScope`. Put every edit under `changes`; never put those fields at the proposal top level.',
     '- `update`: rewrite title/description/tags/body of targets[0]. `retag`: change tags. `link`: add `[[name]]` links by rewriting body while preserving the original meaning.',
+    '- Every `update`, `retag`, or `link` proposal must include a non-empty `changes` object with at least one of `title`, `description`, `tags`, or `body`. If there is nothing to change, omit the proposal.',
     '- `merge`: targets[0] is kept and updated with the merged content; every other target becomes `invalid`.',
     '- `discard`: mark all targets `invalid` (recoverable). Use for obsolete, superseded, or duplicate memories.',
     '- `delete`: move all targets to trash (the user confirms). Prefer `discard` unless the content is clearly junk.',
@@ -125,6 +128,27 @@ export function buildMaintenancePrompt({ memories, audit, limits = DEFAULT_LIMIT
   userLines.push('## Memories (JSON)');
   userLines.push(JSON.stringify(memoryList, null, 2));
   return { system, user: userLines.join('\n') };
+}
+
+export function buildMaintenanceRepairPrompt({ prompt, response, errors } = {}) {
+  const list = (Array.isArray(errors) ? errors : [])
+    .map((error) => String(error).trim())
+    .filter((error) => error.length > 0);
+  const invalid = typeof response === 'string' && response.length > 0 ? response : '(empty response)';
+  return {
+    system: prompt?.system ?? '',
+    user: [
+      prompt?.user ?? '',
+      '',
+      '## Previous response (invalid proposal output)',
+      invalid,
+      '',
+      '## Validation errors',
+      ...(list.length === 0 ? ['- the response did not match the required proposal schema'] : list.map((error) => `- ${error}`)),
+      '',
+      'Return a corrected JSON object using the required schema. Fix only the listed validation errors. If a proposal cannot be fixed, remove it. Use an empty `proposals` array when nothing should change.',
+    ].join('\n'),
+  };
 }
 
 function findBalancedObject(text, start) {
@@ -169,6 +193,30 @@ function extractFirstJsonObject(text) {
     }
   }
   return null;
+}
+
+function normalizeChangesInput(raw) {
+  const supplied = raw.changes;
+  if (supplied !== undefined && supplied !== null && (typeof supplied !== 'object' || Array.isArray(supplied))) {
+    return { error: 'changes must be an object' };
+  }
+  const changes = supplied !== undefined && supplied !== null ? { ...supplied } : {};
+  // Models occasionally put edit fields at the proposal top level or under a
+  // frontmatter wrapper. Accept those common forms before strict validation.
+  for (const field of EDIT_FIELDS) {
+    if (changes[field] === undefined && raw[field] !== undefined) changes[field] = raw[field];
+  }
+  if (changes.frontmatter !== undefined && changes.frontmatter !== null) {
+    if (typeof changes.frontmatter !== 'object' || Array.isArray(changes.frontmatter)) {
+      return { error: 'changes.frontmatter must be an object' };
+    }
+    for (const field of FRONTMATTER_EDIT_FIELDS) {
+      if (changes[field] === undefined && changes.frontmatter[field] !== undefined) {
+        changes[field] = changes.frontmatter[field];
+      }
+    }
+  }
+  return { changes };
 }
 
 function validateChanges(rawChanges) {
@@ -286,7 +334,12 @@ export function parseMaintenanceResponse(text) {
       continue;
     }
     if (!scope) scope = targets[0].scope;
-    const { changes, error: changeError } = validateChanges(raw.changes);
+    const normalized = normalizeChangesInput(raw);
+    if (normalized.error) {
+      errors.push(`${where}: ${normalized.error}`);
+      continue;
+    }
+    const { changes, error: changeError } = validateChanges(normalized.changes);
     if (changeError) {
       errors.push(`${where}: ${changeError}`);
       continue;
