@@ -150,10 +150,11 @@
 - `extractKeyInfo(text)` → `{ all, numbers, paths, commands }`：数字、路径、反引号命令、拉丁词与中文关键词；合并/压缩前后用于校验关键信息不丢失。
 - `compactText(text)` → `{ changed, body, ... }`：删除重复行与过程叙述；校验输出关键信息是原集合的子集且原关键信息不减少。
 - `detectConflict(a, b)` → 发现同键异值或否定冲突，返回冲突描述或 `null`。
-- `planConsolidation({ entriesByScope, excludeKeys })` → `{ operations, counts }`；`excludeKeys` 中的 `scope:name` 不作为本次操作目标；operations 带 `id`、`kind`、`auto`、`scope`、`targets[{scope,file,name,revision}]`、`rationale`、可选 `basis` 与 `create{scope,file,meta,body}`。只基于 entry 元数据/正文，不调用模型。
+- `planConsolidation({ entriesByScope, excludeKeys, limits })` → `{ operations, counts }`；`excludeKeys` 中的 `scope:name` 不作为本次操作目标；`limits.bodyChars` 约束生成条目正文，超限的合并、抽象或压缩提案不生成；operations 带 `id`、`kind`、`auto`、`scope`、`targets[{scope,file,name,revision}]`、`rationale`、可选 `basis` 与 `create{scope,file,meta,body}`。只基于 entry 元数据/正文，不调用模型。
 - `applyConsolidationOperation(operation, { userStore, projectStore })` → 执行单条操作，返回 `{ ok, applied?, skipped?, error? }`；先校验全部目标 revision，任一过期则整条跳过；生成条目只创建不覆盖；生成内容做凭据模式扫描；失败时删除新条目并恢复已归档目标。
+- `rewriteArchivedLinks({ userStore, projectStore }, linkMap, { bodyChars })` → `{ rewritten, errors }`；在整理应用完成后把激活记忆中指向已归档名称的 `[[name]]` 改指向 `linkMap` 给出的新名称（链式映射解析到最终名称，成环则不改写），只处理实际引用了已归档名称的条目；单条改写会超出 `bodyChars` 或 revision 校验失败时记入 `errors` 并跳过该文件；always-on 文件不参与。
 - 自动整理只应用 `auto: true` 的 `dedup_exact`、`compact`、`flag_conflict`、`flag_stale`、`recheck_inferred`；`merge_similar` 与 `abstract` 永不自动应用。
-- 抽象只从非 `procedural`、非 always-on、无 `inferred` 的条目取证据；`inferred` 条目带 `inferred_from`、`basis`、`inference_depth: 1`、`evidence_hash`，应用即视为用户确认。偏好要求至少两条同向线索或跨两条实例；决策要求至少两条同类决策共享标签；踩坑要求原文根因已定位。
+- 抽象只从非 `procedural`、非 always-on、无 `inferred` 的条目取证据；`inferred` 条目带 `inferred_from`、`basis`、`inference_depth: 1`、`evidence_hash`，应用即视为用户确认。决策要求至少两条同类决策共享标签；踩坑要求原文根因已定位。
 
 ### `src/secrets.js`
 
@@ -220,9 +221,9 @@
   - `POST /memory/maintenance/plan` `{ root }` → `{ ok, planId, audit, reviewed, proposals, model?, emptyReason?, modelError? }`；模型路由由 `host/model-settings.js` 在每次调用前重新解析：用户偏好（`<storageRoot>/preferences.json`）> 插件部署配置（`maintenanceProvider` + `maintenanceModel` + 可选 `maintenanceReasoningEffort`）> DSH 默认模型；所选路由失效时不静默回退，直接写入 `modelError`。`reviewed` 是 `{ memories, auditIssues, errors, warnings }`；没有 active on-file 记忆时跳过模型调用并返回 `emptyReason: "no-memories"`；首次响应没有任何有效提案且存在校验错误时，会带上原始响应和校验错误自动重试一次；重试后仍无有效提案时返回 `emptyReason: "model-error"`，模型成功返回空提案时返回 `emptyReason: "model-empty"`；`model` 是本次路由的 `{ provider, model, reasoningEffort?, source, attempts }`，`attempts` 是本计划实际尝试的模型调用次数（1 或 2）。`targets` 的 revision 由宿主按 `scope:file` 绑定到计划内部的隐藏快照，响应中的 `proposals[].targets` 不含 revision。计划保存在内存 Map（带时间戳），不自动应用。
   - `POST /memory/maintenance/apply` `{ root, planId, proposalIds }` → 先备份相关根，再逐条 `applyProposal`，重建索引、清缓存，返回 `{ ok, applied, skipped, errors }`。
   - `POST /memory/consolidate/plan` `{ root, trigger? }` → `{ ok, root, planId, trigger, reviewed, counts, operations }`；`trigger` 默认 `manual`，`index-pressure` 仅在索引用量达到上限 80% 时执行自动操作；返回的 `targets` 不含 revision，计划保存在宿主内存 Map（带时间戳），不自动应用。
-  - `POST /memory/consolidate/apply` `{ root, planId, operationIds?, applyAuto? }` → 先备份相关根，再逐条 `applyConsolidationOperation`，重建索引、清缓存，返回 `{ ok, applied, skipped, errors, backups }`；`applyAuto: true` 会额外选中计划中的全部自动操作。
+  - `POST /memory/consolidate/apply` `{ root, planId, operationIds?, applyAuto? }` → 先备份相关根，再逐条 `applyConsolidationOperation`，随后按成功归档的名称重写激活记忆中的链接，重建索引、清缓存，返回 `{ ok, applied, skipped, errors, backups, rewrites }`；`applyAuto: true` 会额外选中计划中的全部自动操作。
   - `POST /memory/consolidate/confirm` `{ root, scope, file, expectedRevision? }` → 确认推断条目：写 `confirmed: true`、`stale: false`，返回 `{ ok, scope, file, revision, confirmed }`。
-  - 写后增量：工具写入或直接写入后，由 `MemoryService.scheduleAutoConsolidation(context, 'write', { excludeTargets })` 异步执行自动操作，不阻塞写入结果，失败只记日志；本次刚写入的目标不进入这次自动整理，下一次写入或手动 dry-run 再覆盖。
+  - 写后增量：工具写入或直接写入后，由 `MemoryService.scheduleAutoConsolidation(context, 'write', { excludeTargets })` 异步执行自动操作，不阻塞写入结果，失败只记日志；本次刚写入的目标不进入这次自动整理，下一次写入或手动 dry-run 再覆盖；自动操作成功归档后同样重写指向已归档名称的链接。
 - HTTP 响应：成功 200 `{ ok: true, ... }`；业务失败 200 `{ ok: false, error, code? }`；非法方法 405；服务器异常 500 并 `logger.warn`。
 
 ## 前端 `client.js`

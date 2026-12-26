@@ -25,7 +25,7 @@ The bundle inserts one Loader row, `dsh-memory`, and serves the Web settings pag
 - Relationships are computed live from files: shared tags (undirected tag edge), `[[name]]` links (directed link edge), and `supersedes` (new to old). The settings graph draws tags shared by at least two memories as hubs and leaves single-use tags out so isolated memories stay isolated.
 - The `memory` tool offers `list`, `read`, `add`, `update`, `search`, and `discard`; versions stay host-side and structural audits run in the Maintenance panel.
 - Manual maintenance produces proposals from the model; nothing changes until you select and apply them.
-- Entry-level consolidation deduplicates exact facts, compacts process narration, proposes similar merges, and abstracts repeated preferences or decisions. Automatic operations are deterministic and never rewrite procedural memories; originals are tombstoned with `archived_at` and remain restorable.
+- Entry-level consolidation deduplicates exact facts, compacts process narration, proposes similar merges, and abstracts decisions grouped by shared tags. Automatic operations are deterministic and never rewrite procedural memories; originals are tombstoned with `archived_at` and remain restorable.
 - A settings page at **Settings → Memory** browses and edits everything from the browser.
 
 ## Entry point

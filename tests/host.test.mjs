@@ -2179,7 +2179,7 @@ test('routes: consolidation dry-run, apply, stale skip and inferred confirmation
     created: '2026-12-20', updated: '2026-12-20', inferred: true, confirmed: false, stale: true,
     inferred_from: ['cons-a'], basis: 'test',
   }
-  const inferredText = renderMemoryFile(inferredMeta, '偏好清淡。')
+  const inferredText = renderMemoryFile(inferredMeta, '推断正文。')
   const written = await env.context.projectStore.writeFile('inferred-note.md', inferredText)
   const confirmed = await callRoute(route.routes, 'POST', '/memory/consolidate/confirm', {
     body: { root: 'project:ws1', scope: 'project', file: 'inferred-note.md', expectedRevision: written.revision },
@@ -2196,13 +2196,11 @@ test('service: scheduled write consolidation applies only automatic operations',
   const env = await makeEnv(t)
   await env.call(addArgs({ file: 'auto-a.md', title: '自动事实', description: '自动描述', body: '端口 7070。' }))
   await env.call(addArgs({ file: 'auto-b.md', title: '自动事实', description: '自动描述', body: '端口 7070。\n路径 /data/auto.mjs。' }))
-  await env.call(addArgs({ file: 'auto-pref.md', title: '口味', description: '不要辣', tags: ['food'], body: '不要辣，不要葱，牛肉要瘦。' }))
   const run = env.service.scheduleAutoConsolidation(env.context, 'write')
   assert.ok(run)
   await run
   const entries = await env.context.projectStore.listEntries({ includeInvalid: true })
   assert.ok(entries.some((entry) => entry.meta.merged_from))
-  assert.equal(entries.some((entry) => entry.meta.title === '偏好清淡'), false, 'preference abstraction is not automatic')
   assert.equal(entries.find((entry) => entry.file === 'auto-a.md').meta.status, 'invalid')
 })
 
@@ -2223,4 +2221,33 @@ test('service: scheduled consolidation excludes the just-written target until th
   entries = await env.context.projectStore.listEntries({ includeInvalid: true })
   assert.equal(entries.find((entry) => entry.file === 'exclude-a.md').meta.status, 'invalid')
   assert.ok(entries.some((entry) => entry.meta.merged_from))
+})
+
+test('routes: consolidation rewrites links to archived memories after apply', async (t) => {
+  const env = await makeEnv(t)
+  const route = makeRouteCtx()
+  installMemoryRoutes({ ctx: route.ctx, service: env.service, logger: env.logger })
+  await env.call(addArgs({ file: 'dup-a.md', title: '同一事实', description: '同一描述', body: '端口 8181。\n路径 /data/dup.mjs。' }))
+  await env.call(addArgs({ file: 'dup-b.md', title: '同一事实', description: '同一描述', body: '端口 8181。\n路径 /data/dup.mjs。\n命令 `pnpm test`。' }))
+  await env.call(addArgs({ file: 'referrer.md', title: '引用者', description: '引用重复事实', body: '详见 [[dup-a]]。' }))
+
+  const plan = await callRoute(route.routes, 'POST', '/memory/consolidate/plan', { body: { root: 'project:ws1' } })
+  assert.equal(plan.body.ok, true, JSON.stringify(plan.body))
+  const dedup = plan.body.operations.find((op) => op.kind === 'dedup_exact')
+  assert.ok(dedup, JSON.stringify(plan.body.operations))
+
+  const applied = await callRoute(route.routes, 'POST', '/memory/consolidate/apply', {
+    body: { root: 'project:ws1', planId: plan.body.planId, operationIds: [dedup.id] },
+  })
+  assert.equal(applied.body.ok, true, JSON.stringify(applied.body))
+  assert.equal(applied.body.rewrites.errors.length, 0, JSON.stringify(applied.body.rewrites))
+  const createdFile = applied.body.applied[0].detail.created.split(':')[1]
+  const created = await env.context.projectStore.readFile(createdFile)
+  const referrer = await env.context.projectStore.readFile('referrer.md')
+  assert.ok(referrer.body.includes(`[[${created.meta.name}]]`), referrer.body)
+  assert.equal(referrer.body.includes('[[dup-a]]'), false)
+
+  const audit = await callRoute(route.routes, 'GET', '/memory/audit?root=project:ws1')
+  assert.equal(audit.body.ok, true, JSON.stringify(audit.body))
+  assert.equal(audit.body.issues.some((issue) => issue.code === 'LINK_TO_INVALID'), false)
 })

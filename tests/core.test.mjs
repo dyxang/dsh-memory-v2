@@ -60,6 +60,7 @@ import { applyProposal, normalizeProposal } from '../src/maintenance.js';
 import {
   planConsolidation,
   applyConsolidationOperation,
+  rewriteArchivedLinks,
   compactText,
   extractKeyInfo,
   detectConflict,
@@ -2962,25 +2963,21 @@ test('consolidation: contradictory values are flagged, never merged', async t =>
   assert.equal(after.some(entry => entry.meta.merged_from), false);
 });
 
-test('consolidation: one preference clue and one decision do not become rules', async t => {
+test('consolidation: one decision does not become a rule', async t => {
   const fx = await consolidationFixture(t, [
-    { file: 'pref-one.md', title: '口味', description: '不要辣', tags: ['food'], body: '不要辣。' },
     { file: 'decision-one.md', title: '分组决策', description: '调价按物料分组', tags: ['pricing'], body: '决定采用按物料分组。' },
   ]);
   const entries = await fx.store.listEntries({ includeInvalid: true });
   const plan = planConsolidation({ entriesByScope: { project: entries } });
   assert.equal(plan.operations.filter(op => op.kind === 'abstract').length, 0);
 
-  await putMemory(fx.store, 'pref-two.md', {
-    name: 'pref-two', title: '口味二', description: '不要葱', type: 'semantic', tags: ['food'],
-  }, '不要葱，牛肉要瘦。');
   await putMemory(fx.store, 'decision-two.md', {
     name: 'decision-two', title: '分组决策二', description: '调价按单价分组', type: 'semantic', tags: ['pricing'],
   }, '决定采用按单价分组。');
   const more = await fx.store.listEntries({ includeInvalid: true });
   const next = planConsolidation({ entriesByScope: { project: more } });
   const abstracts = next.operations.filter(op => op.kind === 'abstract');
-  assert.ok(abstracts.length >= 2, JSON.stringify(next.operations.map(op => op.kind)));
+  assert.equal(abstracts.length, 1, JSON.stringify(next.operations.map(op => op.kind)));
   for (const op of abstracts) {
     assert.equal(op.auto, false);
     assert.equal(op.requiresConfirmation, true);
@@ -2989,9 +2986,9 @@ test('consolidation: one preference clue and one decision do not become rules', 
     assert.ok(Array.isArray(op.create.meta.inferred_from) && op.create.meta.inferred_from.length > 0);
     assert.ok(op.create.meta.basis);
   }
-  const preference = abstracts.find(op => op.create.meta.title === '偏好清淡');
-  assert.ok(preference, 'two same-direction clues produce a preference proposal');
-  assert.ok(preference.create.meta.inferred_from.includes('pref-two'));
+  const decision = abstracts[0];
+  assert.equal(decision.create.meta.title, '同类决策：pricing');
+  assert.ok(decision.create.meta.inferred_from.includes('decision-two'));
 });
 
 test('consolidation: similar entries produce a union proposal, not an automatic merge', async t => {
@@ -3018,6 +3015,90 @@ test('consolidation: similar entries produce a union proposal, not an automatic 
   assert.equal((await fx.store.readFile('similar-b.md')).meta.status, 'invalid');
 });
 
+test('consolidation: links to archived sources are rewritten and oversized merges are skipped', async t => {
+  const fx = await consolidationFixture(t, [
+    { file: 'alpha.md', title: '插件甲', description: '安装位置', tags: ['plugin', 'setup'], body: '路径 /data/work/alpha.mjs。\n相关：[[beta]]。\n端口 9090，详见 [[beta]]。\n命名规范：见 [[beta]]。' },
+    { file: 'beta.md', title: '插件乙', description: '安装方式', tags: ['plugin', 'setup'], body: '路径 /data/work/beta.mjs。\n命令 `pnpm add beta`。' },
+    { file: 'gamma.md', title: '插件丙', description: '验证方式', tags: ['plugin'], body: '详见 [[alpha]]。\n端口 8080。' },
+  ]);
+  const entries = await fx.store.listEntries({ includeInvalid: true });
+
+  const tight = planConsolidation({ entriesByScope: { project: entries }, limits: { bodyChars: 30 } });
+  assert.equal(tight.operations.filter(op => op.kind === 'merge_similar').length, 0);
+
+  const plan = planConsolidation({ entriesByScope: { project: entries }, limits: { bodyChars: 2000 } });
+  const merge = plan.operations.find(op => op.kind === 'merge_similar');
+  assert.ok(merge, JSON.stringify(plan.operations));
+  const archived = new Set(merge.targets.map(target => target.name));
+  const result = await applyConsolidationOperation(merge, { projectStore: fx.store });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const created = (await fx.store.listEntries({ includeInvalid: true }))
+    .find(entry => entry.file === merge.create.file);
+  assert.ok(created);
+  assert.ok(created.body.length <= 2000);
+  assert.equal(parseLinks(created.body).some(link => archived.has(link.target)), false);
+  assert.equal(parseLinks(created.body).some(link => link.target === created.meta.name), false);
+  assert.equal(created.body.includes('相关：'), false);
+  assert.equal(created.body.includes('命名规范'), false);
+  assert.ok(created.body.includes('端口 9090。'));
+  const linkMap = new Map(merge.targets.map(target => [target.name, created.meta.name]));
+  const rewrites = await rewriteArchivedLinks({ projectStore: fx.store }, linkMap, { bodyChars: 2000 });
+  assert.deepEqual(rewrites.errors, []);
+  const gamma = await fx.store.readFile('gamma.md');
+  assert.ok(parseLinks(gamma.body).some(link => link.target === created.meta.name));
+  assert.equal(parseLinks(gamma.body).some(link => link.target === 'alpha'), false);
+  const auditResult = auditMemory({
+    roots: [{
+      scope: 'project',
+      entries: await fx.store.listEntries({ includeInvalid: true }),
+      indexText: await fx.store.readIndex(),
+    }],
+  });
+  assert.equal(auditResult.issues.some(issue => issue.code === 'LINK_TO_INVALID'), false);
+  assert.equal(auditResult.issues.some(issue => issue.code === 'BODY_TOO_LONG'), false);
+});
+
+test('consolidation: rewriteArchivedLinks resolves chains and leaves unrelated bodies alone', async t => {
+  const fx = await consolidationFixture(t, [
+    { file: 'ref.md', title: '引用', description: '引用链', tags: ['ref'], body: '见 [[a]] 与 [[b]]。' },
+    { file: 'plain.md', title: '普通', description: '普通正文', tags: ['ref'], body: '相关：[[plain]]。\n端口 8080。' },
+  ]);
+  const chain = new Map([['a', 'b'], ['b', 'c']]);
+  const result = await rewriteArchivedLinks({ projectStore: fx.store }, chain, { bodyChars: 2000 });
+  assert.deepEqual(result.errors, []);
+  const ref = await fx.store.readFile('ref.md');
+  assert.ok(ref.body.includes('[[c]]'));
+  assert.equal(ref.body.includes('[[a]]'), false);
+  assert.equal(ref.body.includes('[[b]]'), false);
+  // A pre-existing self-link unrelated to the rewrite is not touched.
+  const plain = await fx.store.readFile('plain.md');
+  assert.ok(plain.body.includes('[[plain]]'));
+  assert.ok(plain.body.includes('端口 8080。'));
+  // A cyclic map resolves to nothing and leaves the body as it was.
+  const before = ref.body;
+  const cycle = await rewriteArchivedLinks(
+    { projectStore: fx.store },
+    new Map([['c', 'a'], ['a', 'c']]),
+    { bodyChars: 2000 },
+  );
+  assert.deepEqual(cycle.rewritten, []);
+  assert.equal((await fx.store.readFile('ref.md')).body, before);
+});
+
+test('consolidation: a self-link-only description falls back to the title', async t => {
+  const fx = await consolidationFixture(t, [
+    { file: 'title-a.md', title: '同名主题', description: '详见 [[title-b]]', tags: ['same'], body: '正文一。' },
+    { file: 'title-b.md', title: '同名主题', description: '详见 [[title-b]]', tags: ['same'], body: '正文二。' },
+  ]);
+  const entries = await fx.store.listEntries({ includeInvalid: true });
+  const plan = planConsolidation({ entriesByScope: { project: entries }, limits: { bodyChars: 2000 } });
+  const op = plan.operations.find(candidate => candidate.kind === 'dedup_exact' && candidate.create);
+  assert.ok(op, JSON.stringify(plan.operations));
+  assert.equal(op.create.meta.description, '同名主题');
+  assert.equal(parseLinks(op.create.meta.description).length, 0);
+  assert.equal(parseLinks(op.create.body).some(link => link.target === op.create.meta.name), false);
+});
+
 test('consolidation: a concurrent edit makes the proposal skip without overwriting', async t => {
   const fx = await consolidationFixture(t, [
     { file: 'race-a.md', title: '同一事实', description: '同一描述', tags: ['race'], body: '端口 8080。' },
@@ -3040,13 +3121,13 @@ test('consolidation: a concurrent edit makes the proposal skip without overwriti
 
 test('consolidation: inferred evidence changes trigger a re-evaluation proposal', async t => {
   const fx = await consolidationFixture(t, [
-    { file: 'taste-a.md', title: '口味一', description: '不要辣', tags: ['food'], body: '不要辣。' },
-    { file: 'taste-b.md', title: '口味二', description: '不要葱', tags: ['food'], body: '不要葱，牛肉要瘦。' },
+    { file: 'decision-a.md', title: '分组决策一', description: '调价按物料分组', tags: ['pricing'], body: '决定采用按物料分组。' },
+    { file: 'decision-b.md', title: '分组决策二', description: '调价按单价分组', tags: ['pricing'], body: '决定采用按单价分组。' },
   ]);
   const entries = await fx.store.listEntries({ includeInvalid: true });
   const plan = planConsolidation({ entriesByScope: { project: entries } });
   const abstract = plan.operations.find(op => op.kind === 'abstract');
-  assert.ok(abstract);
+  assert.ok(abstract, JSON.stringify(plan.operations));
   assert.equal((await applyConsolidationOperation(abstract, { projectStore: fx.store })).ok, true);
   const after = await fx.store.listEntries({ includeInvalid: true });
   const inferred = after.find(entry => entry.meta.inferred === 'true' || entry.meta.inferred === true);
@@ -3054,7 +3135,7 @@ test('consolidation: inferred evidence changes trigger a re-evaluation proposal'
   const evidenceName = abstract.targets[0].file.replace(/\.md$/, '');
   const evidence = await fx.store.readFile(`${evidenceName}.md`);
   await fx.store.updateFile(`${evidenceName}.md`, {
-    body: `${evidence.body}\n不要香菜。`,
+    body: `${evidence.body}\n决定采用组合分组。`,
     expectedRevision: evidence.revision,
   });
   const changed = await fx.store.listEntries({ includeInvalid: true });
@@ -3107,20 +3188,6 @@ test('consolidation: prompt view loses duplicate index lines but keeps recall', 
   assert.ok(created.body.includes('独特词乙'));
 });
 
-
-test('consolidation: one entry with two same-direction clues yields a preference proposal', async t => {
-  const fx = await consolidationFixture(t, [
-    { file: 'pref-single.md', title: '口味', description: '不要辣', tags: ['food'], body: '不要辣，不要葱，牛肉要瘦。' },
-  ]);
-  const entries = await fx.store.listEntries({ includeInvalid: true });
-  const plan = planConsolidation({ entriesByScope: { project: entries } });
-  const abstract = plan.operations.find(op => op.kind === 'abstract');
-  assert.ok(abstract, JSON.stringify(plan.operations));
-  assert.equal(abstract.create.meta.title, '偏好清淡');
-  assert.deepEqual(abstract.create.meta.inferred_from, ['pref-single']);
-  assert.equal(abstract.auto, false);
-  assert.equal(abstract.requiresConfirmation, true);
-});
 
 test('consolidation: conflict components flag every member in one atomic operation', async t => {
   const fx = await consolidationFixture(t, [

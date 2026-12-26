@@ -16,7 +16,7 @@ import { buildGraph, buildGraphView, neighborsFor } from '../src/graph.js'
 import { auditMemory } from '../src/audit.js'
 import { buildMaintenancePrompt, buildMaintenanceRepairPrompt, parseMaintenanceResponse } from '../src/prompt.js'
 import { applyProposal } from '../src/maintenance.js'
-import { planConsolidation, applyConsolidationOperation, evidenceHash } from '../src/consolidate.js'
+import { planConsolidation, applyConsolidationOperation, evidenceHash, rewriteArchivedLinks } from '../src/consolidate.js'
 import { isAlwaysOnFile, isSafeMemoryFile } from '../src/paths.js'
 import { ALWAYS_ON_FILE, SCOPES } from '../src/constants.js'
 import { isMetaTrue } from '../src/format.js'
@@ -25,6 +25,15 @@ import { MaintenanceModelSettings } from './model-settings.js'
 
 const PLAN_TTL_MS = 60 * 60 * 1000
 const MAX_PLANS = 20
+
+function recordConsolidationLinks(linkMap, operation) {
+  if (!operation?.create?.meta?.name) return
+  for (const target of operation.targets ?? []) {
+    if (typeof target?.name === 'string' && target.name !== '') {
+      linkMap.set(target.name, operation.create.meta.name)
+    }
+  }
+}
 
 export class MemoryService {
   /**
@@ -659,7 +668,7 @@ export class MemoryService {
       for (const target of this._targets(desc)) {
         entriesByScope[target.scope] = await target.store.listEntries({ includeInvalid: true })
       }
-      const plan = planConsolidation({ entriesByScope })
+      const plan = planConsolidation({ entriesByScope, limits: limitsFor(this.config) })
       this._pruneConsolidationPlans()
       const planId = `consolidate-${Date.now().toString(36)}-${++this.consolidationPlanSeq}`
       this.consolidationPlans.set(planId, {
@@ -710,7 +719,7 @@ export class MemoryService {
         throw memoryError('MEMORY_ARGUMENT', 'none of the requested operations belong to this plan')
       }
       if (selected.length === 0) {
-        return { ok: true, root: desc.key, planId, applied: [], skipped: [], errors: [], backups: [] }
+        return { ok: true, root: desc.key, planId, applied: [], skipped: [], errors: [], backups: [], rewrites: { rewritten: [], errors: [] } }
       }
       const backups = []
       try {
@@ -725,6 +734,7 @@ export class MemoryService {
       const applied = []
       const skipped = []
       const errors = []
+      const linkMap = new Map()
       for (const operation of selected) {
         let result
         try {
@@ -738,6 +748,7 @@ export class MemoryService {
         }
         if (result?.ok === true) {
           applied.push({ id: operation.id, kind: operation.kind, detail: result.applied ?? null })
+          recordConsolidationLinks(linkMap, operation)
         } else if (result?.skipped !== undefined) {
           skipped.push({
             id: operation.id,
@@ -756,6 +767,10 @@ export class MemoryService {
           })
         }
       }
+      const rewrites = await this._rewriteArchivedLinks(stores, linkMap)
+      for (const failure of rewrites.errors) {
+        errors.push({ id: null, kind: 'rewrite', scope: failure.scope, file: failure.file, error: failure.error })
+      }
       for (const target of this._targets(desc)) {
         try {
           await target.store.reconcileIndex()
@@ -771,7 +786,7 @@ export class MemoryService {
           this.logger?.warn?.(`dsh-memory: prompt cache refresh after consolidation failed for ${target.scope}: ${message}`)
         }
       }
-      return { ok: true, root: desc.key, planId, applied, skipped, errors, backups }
+      return { ok: true, root: desc.key, planId, applied, skipped, errors, backups, rewrites }
     })
   }
 
@@ -869,6 +884,21 @@ export class MemoryService {
     return run
   }
 
+  // Rewrite links to archived memories after consolidation. Link rewrite is
+  // best effort: a failure must not abort index rebuild or prompt refresh.
+  async _rewriteArchivedLinks(stores, linkMap) {
+    if (linkMap.size === 0) return { rewritten: [], errors: [] }
+    try {
+      return await rewriteArchivedLinks(stores, linkMap, {
+        bodyChars: limitsFor(this.config).bodyChars,
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.logger?.warn?.(`dsh-memory: link rewrite failed: ${message}`)
+      return { rewritten: [], errors: [{ scope: null, file: null, error: message }] }
+    }
+  }
+
   async _runAutoConsolidation(memory, trigger, excludeKeys) {
     try {
       const entriesByScope = {}
@@ -883,14 +913,24 @@ export class MemoryService {
         const nearChars = limits.index.chars > 0 && chars >= Math.floor(limits.index.chars * 0.8)
         if (!nearLines && !nearChars) return
       }
-      const plan = planConsolidation({ entriesByScope, excludeKeys })
+      const plan = planConsolidation({ entriesByScope, excludeKeys, limits: limitsFor(this.config) })
       const stores = { userStore: memory.userStore, projectStore: memory.projectStore }
+      const linkMap = new Map()
       for (const operation of plan.operations) {
         if (operation.auto !== true) continue
         try {
-          await applyConsolidationOperation(operation, stores)
+          const result = await applyConsolidationOperation(operation, stores)
+          if (result?.ok === true) recordConsolidationLinks(linkMap, operation)
         } catch (error) {
           this.logger?.warn?.(`dsh-memory: auto consolidation ${operation.kind} failed: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+      if (linkMap.size > 0) {
+        const rewrites = await this._rewriteArchivedLinks(stores, linkMap)
+        for (const failure of rewrites.errors) {
+          this.logger?.warn?.(
+            `dsh-memory: auto link rewrite failed for ${failure.scope}:${failure.file ?? ''}: ${failure.error}`,
+          )
         }
       }
       for (const store of [memory.userStore, memory.projectStore]) {

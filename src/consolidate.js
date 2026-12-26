@@ -42,18 +42,6 @@ const ROOT_CAUSE_RE = /(?:根因|根本原因|root\s*cause)\s*[:：]\s*(.+)/i;
 const EXCLUDE_TAG_RE = /^(?:env|environment|config|configs|path|paths|version|versions|rule|rules|hard-rule|temp|temporary|环境|配置|路径|版本|规则|临时)$/i;
 const EXCLUDE_TEXT_RE = /(?:环境|配置|路径|版本|硬规则|临时状态|临时|AGENTS\.md|skill|规则文件)/i;
 
-const PREFERENCE_RULES = [
-  { category: '清淡', clue: '不要辣', re: /不要辣|不吃辣|忌辣|不放辣|少辣|微辣/ },
-  { category: '清淡', clue: '不要葱', re: /不要葱|不吃葱|忌葱|不放葱/ },
-  { category: '清淡', clue: '不要蒜', re: /不要蒜|不吃蒜|忌蒜|不放蒜/ },
-  { category: '清淡', clue: '不要香菜', re: /不要香菜|不吃香菜/ },
-  { category: '清淡', clue: '少油少盐', re: /少油|少盐|少糖|不油腻|口味清淡|吃得清淡/ },
-  { category: '清淡', clue: '牛肉要瘦', re: /牛肉要瘦|要瘦|不要肥|不吃肥|瘦肉/ },
-  { category: '少糖', clue: '少糖', re: /不要糖|不吃糖|少糖|无糖|不加糖/ },
-  { category: '不喝酒', clue: '不喝酒', re: /不喝酒|戒酒|忌酒/ },
-];
-const EXPLICIT_GENERALIZATION_RE = /(?:我一般|我一向|我平时|我习惯|通常|一律|总是|向来|一直)/;
-
 function compareStrings(a, b) {
   if (a < b) return -1;
   if (a > b) return 1;
@@ -460,40 +448,77 @@ function newFileBase(prefix, seed) {
   return `${prefix}-${hash}`;
 }
 
-function buildDerivedMeta({ kind, entries, name, title, description, body, inferred = false }) {
-  const base = entries.reduce((best, entry) => (betterEntry(best, entry) === entry ? entry : best), entries[0]);
-  const tags = uniqueStrings(entries.flatMap(entry => entry.meta?.tags ?? [])).sort(compareStrings);
-  const meta = {
-    name,
-    title: title || String(base.meta?.title ?? '').trim() || name,
-    description: description || unionDescriptions(entries) || String(base.meta?.description ?? '').trim() || name,
-    type: inferred ? 'semantic' : (base.meta?.type ?? 'semantic'),
-    scope: entryScope(base),
-    layer: 'on-file',
-    tags: tags.length > 0 ? tags : ['consolidated'],
-    status: 'active',
-    created: earliestDate(entries),
-    updated: today(),
-    source: 'consolidation',
-  };
-  if (kind === 'dedup_exact' || kind === 'merge_similar') meta.merged_from = entries.map(entryName).sort(compareStrings);
-  if (kind === 'compact') meta.compacted_from = entries.map(entryName).sort(compareStrings);
-  if (inferred) {
-    meta.inferred = true;
-    meta.inferred_from = entries.map(entryName).sort(compareStrings);
-    meta.confirmed = true;
-    meta.inference_depth = 1;
+// Rewrite [[name]] / [[name|alias]] links whose target is a key of linkMap.
+function rewriteLinks(text, linkMap) {
+  return String(text ?? '').replace(/\[\[([^\[\]]+)\]\]/g, (match, inner) => {
+    const pipe = inner.indexOf('|');
+    const target = (pipe === -1 ? inner : inner.slice(0, pipe)).trim();
+    const replacement = linkMap.get(target);
+    if (!replacement) return match;
+    return `[[${replacement}${pipe === -1 ? '' : inner.slice(pipe)}]]`;
+  });
+}
+
+const SEE_ALSO_INTRO = '(?:详见|另见|参见|参考|相关|(?<![\\u4e00-\\u9fff])见)';
+
+// A created entry absorbs its sources, so links that now point at the entry
+// itself carry no information. Drop the whole reference clause ("详见 [[x]]。")
+// and repair the punctuation left where it used to sit.
+function dropSelfLinks(text, selfName) {
+  const escaped = selfName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const link = `\\[\\[${escaped}(?:\\|[^\\]]*)?\\]\\]`;
+  let out = String(text ?? '');
+  // Intro word + one or more self-links + trailing punctuation as one clause.
+  out = out.replace(
+    new RegExp(`${SEE_ALSO_INTRO}\\s*[:：]?\\s*${link}(?:[、,，和与]\\s*${link})*[。；;，,]?`, 'g'),
+    '',
+  );
+  // Bare self-links left in the middle of a sentence, with their separators.
+  out = out.replace(new RegExp(`[、,，]?\\s*${link}`, 'g'), '');
+  return out
+    .split('\n')
+    .map(line => line
+      .replace(/([：:])\s*[。；;，,]+/g, '$1')
+      .replace(/([。！？!?])\s*[。；;，,]+/g, '$1')
+      .replace(/([；;，,])\s*[。；;，,]+/g, '$1')
+      .replace(/([；;，,])\s*([。！？!?])/g, '$2')
+      .replace(/^\s*[。；;，,、：:]+/, '')
+      .replace(/\s*[，,；;、]+$/, '。')
+      .replace(/[ \t]{2,}/g, ' ')
+      .trim())
+    .filter(line => line !== '' && !/^[。；;，,、：:]+$/.test(line))
+    // A label left alone behind the removed reference ("命名规范：") is noise.
+    .filter(line => !/^[^。！？!?]{1,20}[：:]$/.test(line))
+    .join('\n')
+    .trim();
+}
+
+// Follow chained replacements ("a -> b -> c") to the surviving name; a cycle
+// resolves to no replacement so its links stay untouched instead of looping.
+function resolveLinkMap(linkMap) {
+  const resolved = new Map();
+  for (const start of linkMap.keys()) {
+    const seen = new Set();
+    let current = start;
+    let next = linkMap.get(current);
+    while (next && !seen.has(current)) {
+      seen.add(current);
+      current = next;
+      next = linkMap.get(current);
+    }
+    if (current !== start && !seen.has(current)) resolved.set(start, current);
   }
-  const finalTitle = meta.title;
-  const finalDescription = meta.description;
-  const finalBody = body !== undefined && body !== null
-    ? String(body)
-    : unionBodies(entries, finalTitle, finalDescription);
-  return { meta, body: finalBody };
+  return resolved;
+}
+
+function rewriteEntryLinks(text, linkMap, selfName) {
+  const rewritten = rewriteLinks(text, linkMap);
+  if (!selfName) return rewritten;
+  return dropSelfLinks(rewritten, selfName);
 }
 
 function buildAndValidateDerived(opts) {
-  const { kind, entries, prefix, title, description, inferred = false, strictInfo = true } = opts;
+  const { kind, entries, prefix, title, description, inferred = false, strictInfo = true, bodyChars } = opts;
   const seed = JSON.stringify({
     kind,
     names: entries.map(entryName).sort(compareStrings),
@@ -530,7 +555,48 @@ function buildAndValidateDerived(opts) {
     const compacted = compactText(finalBody);
     if (compacted.changed) finalBody = compacted.body;
   }
+  const selfMap = new Map(entries.map(entry => [entryName(entry), name]));
+  if (selfMap.size > 0) {
+    finalBody = rewriteEntryLinks(finalBody, selfMap, name);
+    const cleanedDescription = rewriteEntryLinks(built.meta.description, selfMap, name);
+    // Description is required. If it was only a self-link, fall back to the
+    // title instead of keeping the dangling link.
+    built.meta.description = cleanedDescription || built.meta.title || name;
+  }
+  if (Number.isInteger(bodyChars) && bodyChars > 0 && finalBody.length > bodyChars) return null;
   return { name, file: `${name}.md`, meta: built.meta, body: finalBody };
+}
+
+function buildDerivedMeta({ kind, entries, name, title, description, body, inferred = false }) {
+  const base = entries.reduce((best, entry) => (betterEntry(best, entry) === entry ? entry : best), entries[0]);
+  const tags = uniqueStrings(entries.flatMap(entry => entry.meta?.tags ?? [])).sort(compareStrings);
+  const meta = {
+    name,
+    title: title || String(base.meta?.title ?? '').trim() || name,
+    description: description || unionDescriptions(entries) || String(base.meta?.description ?? '').trim() || name,
+    type: inferred ? 'semantic' : (base.meta?.type ?? 'semantic'),
+    scope: entryScope(base),
+    layer: 'on-file',
+    tags: tags.length > 0 ? tags : ['consolidated'],
+    status: 'active',
+    created: earliestDate(entries),
+    updated: today(),
+    source: 'consolidation',
+  };
+  if (kind === 'dedup_exact' || kind === 'merge_similar') meta.merged_from = entries.map(entryName).sort(compareStrings);
+  if (kind === 'compact') meta.compacted_from = entries.map(entryName).sort(compareStrings);
+  if (inferred) {
+    meta.inferred = true;
+    meta.inferred_from = entries.map(entryName).sort(compareStrings);
+    meta.confirmed = true;
+    meta.inference_depth = 1;
+  }
+  const finalTitle = meta.title;
+  const finalDescription = meta.description;
+  const finalBody = body !== undefined && body !== null
+    ? String(body)
+    : unionBodies(entries, finalTitle, finalDescription);
+  return { meta, body: finalBody };
 }
 
 function createTargets(entries) {
@@ -561,22 +627,6 @@ function makeOperation(kind, scope, entries, extra = {}) {
     ...(extra.requiresConfirmation === undefined ? {} : { requiresConfirmation: extra.requiresConfirmation }),
     ...(extra.inferred === undefined ? {} : { inferred: extra.inferred }),
   };
-}
-
-function preferenceEvidence(entries) {
-  const byCategory = new Map();
-  for (const entry of entries) {
-    const text = entryFullText(entry);
-    for (const rule of PREFERENCE_RULES) {
-      if (!rule.re.test(text)) continue;
-      const group = byCategory.get(rule.category) ?? { category: rule.category, clues: new Set(), entries: new Set(), generalized: false };
-      group.clues.add(rule.clue);
-      group.entries.add(entry);
-      if (EXPLICIT_GENERALIZATION_RE.test(text)) group.generalized = true;
-      byCategory.set(rule.category, group);
-    }
-  }
-  return [...byCategory.values()];
 }
 
 function decisionSentences(entry) {
@@ -623,9 +673,10 @@ function findEvidenceByName(allEntries, names, scope) {
   return out;
 }
 
-export function planConsolidation({ entriesByScope = {}, excludeKeys = [] } = {}) {
+export function planConsolidation({ entriesByScope = {}, excludeKeys = [], limits = {} } = {}) {
   const operations = [];
   const excluded = new Set((Array.isArray(excludeKeys) ? excludeKeys : []).map(String));
+  const bodyChars = Number.isInteger(limits.bodyChars) && limits.bodyChars > 0 ? limits.bodyChars : 2000;
   const scopes = ['user', 'project'].filter(scope => Array.isArray(entriesByScope[scope]));
   let reviewed = 0;
 
@@ -811,7 +862,7 @@ export function planConsolidation({ entriesByScope = {}, excludeKeys = [] } = {}
         }
       }
       if (hasConflict) continue;
-      const derived = buildAndValidateDerived({ kind: 'dedup_exact', entries: component, prefix: 'consolidated' });
+      const derived = buildAndValidateDerived({ kind: 'dedup_exact', entries: component, prefix: 'consolidated', bodyChars });
       if (!derived || existingFiles.has(derived.file)) continue;
       operations.push(makeOperation('dedup_exact', scope, component, {
         auto: true,
@@ -821,42 +872,8 @@ export function planConsolidation({ entriesByScope = {}, excludeKeys = [] } = {}
       for (const entry of component) claimed.add(entryKey(entry));
     }
 
-    // Preference/style abstraction.
+    // Decision records and root-cause abstractions share the same eligible pool.
     const abstractable = eligible.filter(entry => !claimed.has(entryKey(entry)) && !isAbstractExcluded(entry));
-    for (const group of preferenceEvidence(abstractable)) {
-      const entries = [...group.entries];
-      const clues = [...group.clues];
-      if (clues.length < 2 && entries.length < 2 && !group.generalized) continue;
-      if (entries.some(entry => claimed.has(entryKey(entry)))) continue;
-      const description = `偏好${group.category}：${clues.join('、')}`;
-      const body = `偏好${group.category}。\n线索：${clues.join('、')}`;
-      const derived = buildAndValidateDerived({
-        kind: 'abstract',
-        entries,
-        prefix: 'consolidated',
-        title: `偏好${group.category}`,
-        description,
-        body,
-        inferred: true,
-        strictInfo: false,
-      });
-      if (!derived || existingFiles.has(derived.file)) continue;
-      derived.meta.inferred = true;
-      derived.meta.confirmed = true;
-      derived.meta.inference_depth = 1;
-      derived.meta.inferred_from = entries.map(entryName).sort(compareStrings);
-      derived.meta.basis = `由 ${clues.length} 条同向线索归纳（${clues.join('、')}）`;
-      derived.meta.evidence_hash = evidenceHash(entries);
-      operations.push(makeOperation('abstract', scope, entries, {
-        auto: false,
-        inferred: true,
-        requiresConfirmation: true,
-        rationale: `同类偏好线索归纳为稳定需求：${description}`,
-        basis: derived.meta.basis,
-        create: { scope, file: derived.file, meta: derived.meta, body: derived.body },
-      }));
-      for (const entry of entries) claimed.add(entryKey(entry));
-    }
 
     // Decision records: at least two same-class decisions on one shared tag.
     const decisionEntries = abstractable.filter(entry => !claimed.has(entryKey(entry)) && decisionSentences(entry).length > 0);
@@ -884,6 +901,7 @@ export function planConsolidation({ entriesByScope = {}, excludeKeys = [] } = {}
         body,
         inferred: true,
         strictInfo: false,
+        bodyChars,
       });
       if (!derived || existingFiles.has(derived.file)) continue;
       derived.meta.inferred = true;
@@ -919,6 +937,7 @@ export function planConsolidation({ entriesByScope = {}, excludeKeys = [] } = {}
         body: causes.join('\n'),
         inferred: true,
         strictInfo: false,
+        bodyChars,
       });
       if (!derived || existingFiles.has(derived.file)) continue;
       derived.meta.inferred = true;
@@ -981,7 +1000,7 @@ export function planConsolidation({ entriesByScope = {}, excludeKeys = [] } = {}
     }
     for (const component of [...similarComponents.values()].sort((a, b) => compareStrings(a[0].file, b[0].file))) {
       if (component.length < 2) continue;
-      const derived = buildAndValidateDerived({ kind: 'merge_similar', entries: component, prefix: 'consolidated' });
+      const derived = buildAndValidateDerived({ kind: 'merge_similar', entries: component, prefix: 'consolidated', bodyChars });
       if (!derived || existingFiles.has(derived.file)) continue;
       operations.push(makeOperation('merge_similar', scope, component, {
         auto: false,
@@ -1016,6 +1035,8 @@ export function planConsolidation({ entriesByScope = {}, excludeKeys = [] } = {}
       const name = newFileBase('compacted', seed);
       const file = `${name}.md`;
       if (existingFiles.has(file)) continue;
+      const finalBody = rewriteEntryLinks(nextBody, new Map([[entryName(entry), name]]), name);
+      if (finalBody.length > bodyChars) continue;
       const meta = {
         ...entry.meta,
         name,
@@ -1031,12 +1052,12 @@ export function planConsolidation({ entriesByScope = {}, excludeKeys = [] } = {}
       delete meta.archived_at;
       delete meta.archived_reason;
       delete meta.superseded_by;
-      const derivedText = [meta.title, meta.description, nextBody].join('\n');
+      const derivedText = [meta.title, meta.description, finalBody].join('\n');
       if (findCredential(derivedText)) continue;
       operations.push(makeOperation('compact', scope, [entry], {
         auto: true,
         rationale: `去除过程叙述与重复复述，关键信息集合保持为原集合的子集。`,
-        create: { scope, file, meta, body: nextBody },
+        create: { scope, file, meta, body: finalBody },
       }));
       claimed.add(entryKey(entry));
     }
@@ -1224,4 +1245,52 @@ export async function applyConsolidationOperation(operation, { userStore, projec
     if (err && err.code === 'MEMORY_NOT_FOUND') return { ok: false, skipped: { reason: 'not_found', message: err.message } };
     return { ok: false, error: err?.message ?? String(err) };
   }
+}
+
+// Rewrite links that point at memories archived by an applied operation so the
+// archive does not leave LINK_TO_INVALID entries behind. `linkMap` maps the old
+// name to the surviving entry name. Runs after all operations are applied so
+// chained or cross-operation references resolve to the final entry.
+export async function rewriteArchivedLinks({ userStore, projectStore } = {}, linkMap, { bodyChars } = {}) {
+  const result = { rewritten: [], errors: [] };
+  if (!(linkMap instanceof Map) || linkMap.size === 0) return result;
+  const resolved = resolveLinkMap(linkMap);
+  if (resolved.size === 0) return result;
+  const stores = { user: userStore, project: projectStore };
+  for (const scope of SCOPES) {
+    const store = stores[scope];
+    if (!store) continue;
+    let entries;
+    try {
+      entries = await store.listEntries({ includeInvalid: true });
+    } catch (err) {
+      result.errors.push({ scope, file: null, error: err?.message ?? String(err) });
+      continue;
+    }
+    for (const entry of entries) {
+      // Always-on rules live outside consolidation; re-rendering them here would
+      // corrupt their rule lines.
+      if (isAlwaysOnFile(entry.file) || entry.meta?.layer === 'always-on') continue;
+      if (!entry.valid || entry.meta?.status !== 'active') continue;
+      // Only touch entries that actually reference an archived name; this keeps
+      // unrelated bodies (and their budgets) untouched.
+      const rewrittenLinks = rewriteLinks(entry.body, resolved);
+      if (rewrittenLinks === entry.body) continue;
+      const rewritten = dropSelfLinks(rewrittenLinks, entry.meta.name);
+      if (rewritten === entry.body) continue;
+      if (Number.isInteger(bodyChars) && bodyChars > 0 && rewritten.length > bodyChars) {
+        result.errors.push({ scope, file: entry.file, error: `link rewrite exceeds body budget ${bodyChars}` });
+        continue;
+      }
+      try {
+        await store.writeFile(entry.file, renderMemoryFile(entry.meta, rewritten), {
+          expectedRevision: entry.revision,
+        });
+        result.rewritten.push({ scope, file: entry.file });
+      } catch (err) {
+        result.errors.push({ scope, file: entry.file, error: err?.message ?? String(err) });
+      }
+    }
+  }
+  return result;
 }
