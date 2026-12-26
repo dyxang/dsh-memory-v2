@@ -1272,6 +1272,7 @@ test('memory tool: always-on invalid add and rule line validation', async (t) =>
 
 test('memory tool and service: user-only audit receives project paths', async (t) => {
   const env = await makeEnv(t)
+  const otherWorkspace = join(env.base, 'other-workspace')
   const added = await env.call(addArgs({
     file: 'user-path.md', scope: 'user', title: '用户路径', description: '包含项目路径', tags: ['user'],
     body: `项目路径是 ${env.workspacePath} 。`,
@@ -1280,6 +1281,21 @@ test('memory tool and service: user-only audit receives project paths', async (t
   const serviceAudit = await env.service.audit('user')
   assert.equal(serviceAudit.ok, true, JSON.stringify(serviceAudit))
   assert.ok(serviceAudit.issues.some((issue) => issue.code === 'SUSPICIOUS_USER_CONTENT'), JSON.stringify(serviceAudit.issues))
+
+  // A user memory mentioning an unrelated workspace path must not be flagged
+  // just because that workspace is registered in the same DSH profile.
+  const unrelated = await env.call(addArgs({
+    file: 'user-other-path.md', scope: 'user', title: '其他路径', description: '包含其他项目路径', tags: ['user'],
+    body: `另一个项目在 ${otherWorkspace} 。`,
+  }))
+  assert.equal(unrelated.ok, true, JSON.stringify(unrelated))
+  const after = await env.service.audit('user')
+  assert.equal(after.ok, true, JSON.stringify(after))
+  assert.equal(
+    after.issues.some((issue) => issue.code === 'SUSPICIOUS_USER_CONTENT' && issue.file === 'user-other-path.md'),
+    false,
+    JSON.stringify(after.issues),
+  )
 })
 
 test('memory tool: supersedes frees active count and index budget before the check', async (t) => {

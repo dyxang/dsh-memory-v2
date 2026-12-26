@@ -405,7 +405,10 @@ export function auditMemory({ roots = [], limits, cwd, workspacePath, workspaceP
     );
   }
 
-  // 6. User-scope bodies must not carry project-specific absolute paths.
+  // 6. Active user-scope memories must not carry paths of the active project.
+  // The memory storage root's parent directory (e.g. a shared workspace folder)
+  // is not a project path, and paths from unrelated registered workspaces must
+  // not constrain user memories across sessions.
   const needles = new Set();
   const addNeedle = value => {
     if (typeof value !== 'string') return;
@@ -423,16 +426,9 @@ export function auditMemory({ roots = [], limits, cwd, workspacePath, workspaceP
     addNeedle(rv.root.workspacePath);
     addNeedle(rv.root.cwd);
     addNeedle(rv.root.rootDir);
-    for (const value of Array.isArray(rv.root.workspacePaths) ? rv.root.workspacePaths : []) {
-      addNeedle(value);
-    }
-    if (typeof rv.root.rootDir === 'string' && rv.root.rootDir.trim()) {
-      addNeedle(path.dirname(rv.root.rootDir));
-    }
   }
   addNeedle(cwd);
   addNeedle(workspacePath);
-  for (const value of Array.isArray(workspacePaths) ? workspacePaths : []) addNeedle(value);
 
   if (needles.size > 0) {
     const sortedNeedles = [...needles].sort((a, b) => b.length - a.length);

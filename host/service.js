@@ -384,9 +384,18 @@ export class MemoryService {
   async audit(rootKey) {
     return this._guard('audit', async () => {
       const desc = await this._prepared(rootKey)
-      const { audit } = await this._auditFor(desc)
+      const auditDesc = desc.scope === 'user' ? this._activeSessionProjectDesc() ?? desc : desc
+      const { audit } = await this._auditFor(auditDesc)
       return { ok: true, root: desc.key, scope: desc.scope, issues: audit.issues, counts: audit.counts }
     })
+  }
+
+  _activeSessionProjectDesc() {
+    for (const { sessionId } of this.registry.listContexts()) {
+      const desc = this._resolveRoot(`session:${sessionId}`)
+      if (typeof desc.cwd === 'string' && desc.cwd.length > 0) return desc
+    }
+    return undefined
   }
 
   /* ------------------------------------------------------------- maintenance */
@@ -1016,7 +1025,12 @@ export class MemoryService {
       targets.push({ scope: 'user', store: desc.userStore, rootDir: desc.userRootDir })
     }
     if (desc.projectStore !== undefined) {
-      targets.push({ scope: 'project', store: desc.projectStore, rootDir: desc.projectRootDir, workspacePath: desc.cwd })
+      targets.push({
+        scope: 'project',
+        store: desc.projectStore,
+        rootDir: desc.projectRootDir,
+        workspacePath: typeof desc.cwd === 'string' ? desc.cwd : desc.rootDir,
+      })
     }
     return targets
   }
@@ -1058,24 +1072,26 @@ export class MemoryService {
     return { lines, chars }
   }
 
-  _knownWorkspacePaths(desc) {
+  _activeProjectPaths(desc) {
     const paths = new Set()
     if (typeof desc.cwd === 'string' && desc.cwd.length > 0) paths.add(desc.cwd)
-    for (const { context } of this.registry.listContexts()) {
-      if (typeof context.cwd === 'string' && context.cwd.length > 0) paths.add(context.cwd)
-    }
-    if (typeof this.registry.knownWorkingPaths === 'function') {
-      for (const path of this.registry.knownWorkingPaths()) {
-        if (typeof path === 'string' && path.length > 0) paths.add(path)
+    for (const target of this._targets(desc)) {
+      if (target.scope === 'project' && typeof target.workspacePath === 'string' && target.workspacePath.length > 0) {
+        paths.add(target.workspacePath)
       }
     }
-    const workspaceRegistry = this._workspaceRegistry()
-    try {
-      for (const workspace of workspaceRegistry?.list?.() ?? []) {
-        if (typeof workspace?.path === 'string' && workspace.path.length > 0) paths.add(workspace.path)
+    if (desc.scope === 'project' && typeof desc.cwd === 'string' && desc.cwd.length > 0) {
+      // A session may change its working directory after creation; include that
+      // active directory, but never paths from other sessions or workspaces.
+      if (typeof this.registry.liveWorkingDirectory === 'function') {
+        for (const sessionId of this.registry.contexts?.keys?.() ?? []) {
+          const live = this.registry.liveWorkingDirectory(sessionId)
+          if (live === desc.cwd) {
+            paths.add(live)
+            break
+          }
+        }
       }
-    } catch {
-      /* a missing workspace registry contributes no extra paths */
     }
     return [...paths]
   }
@@ -1092,15 +1108,17 @@ export class MemoryService {
       roots.push({
         scope: target.scope,
         rootDir: target.rootDir,
-        ...(target.scope === 'project' && typeof desc.cwd === 'string' ? { workspacePath: desc.cwd } : {}),
+        ...(target.scope === 'project' && typeof target.workspacePath === 'string'
+          ? { workspacePath: target.workspacePath }
+          : {}),
         entries,
         indexText: typeof indexText === 'string' ? indexText : '',
         usage,
       })
     }
-    const workspacePaths = this._knownWorkspacePaths(desc)
+    const workspacePaths = this._activeProjectPaths(desc)
     const cwd = typeof desc.cwd === 'string' && desc.cwd.length > 0 ? desc.cwd : workspacePaths[0]
-    const audit = auditMemory({ roots, limits, cwd, workspacePaths })
+    const audit = auditMemory({ roots, limits, cwd: desc.cwd, workspacePaths })
     return { roots, audit }
   }
 

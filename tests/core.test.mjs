@@ -1772,7 +1772,7 @@ test('audit: merged index budget sums user and project usage once with scope all
   assert.ok(singleOver[0].message.includes('1 lines'));
 });
 
-test('audit: user-only audit detects project paths via workspacePaths, workspacePath and cwd', async t => {
+test('audit: user-only audit detects active project paths via workspacePath and cwd', async t => {
   const fixture = await auditFixture(t);
   await fixture.userStore.updateFile('u-mem.md', {
     body: 'link to [[p-mem]] and /work/secret-project/src/app.js',
@@ -1790,20 +1790,24 @@ test('audit: user-only audit detects project paths via workspacePaths, workspace
   const baseline = auditMemory({ roots });
   assert.equal(codesOf(baseline).includes('SUSPICIOUS_USER_CONTENT'), false);
 
-  const viaArray = auditMemory({ roots, workspacePaths: ['/work/secret-project', '/other/work'] });
-  const hit = viaArray.issues.find(issue => issue.code === 'SUSPICIOUS_USER_CONTENT');
+  const viaWorkspacePath = auditMemory({ roots, workspacePath: '/work/secret-project' });
+  const hit = viaWorkspacePath.issues.find(issue => issue.code === 'SUSPICIOUS_USER_CONTENT');
   assert.ok(hit);
   assert.equal(hit.severity, 'warn');
   assert.equal(hit.scope, 'user');
   assert.equal(hit.file, 'u-mem.md');
   assert.ok(hit.message.includes('/work/secret-project'));
 
-  for (const extra of [{ workspacePath: '/work/secret-project' }, { cwd: '/work/secret-project' }]) {
+  for (const extra of [{ cwd: '/work/secret-project' }, { roots: [...roots, { scope: 'project', workspacePath: '/work/secret-project' }] }]) {
     const result = auditMemory({ roots, ...extra });
     assert.ok(result.issues.some(issue => issue.code === 'SUSPICIOUS_USER_CONTENT'));
   }
 
-  const unrelated = auditMemory({ roots, workspacePaths: ['/some/other/project'] });
+  // Paths from unrelated workspaces and the storage root's parent directory are
+  // not project-specific; otherwise any shared workspace folder would flag user memories.
+  const unrelated = auditMemory({
+    roots: [...roots, { scope: 'project', rootDir: '/data/dsh-home/memories/projects/project-1/memory', workspacePath: '/some/other/project' }],
+  });
   assert.equal(codesOf(unrelated).includes('SUSPICIOUS_USER_CONTENT'), false);
 });
 
