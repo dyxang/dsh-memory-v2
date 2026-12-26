@@ -194,7 +194,7 @@
   - `GET /memory/maintenance/model` → `{ ok, preference, deployment, effective, preferenceError?, deploymentError?, effectiveError? }`，`effective.source` 为 `preference | preference-default | deployment | dsh-default`
   - `POST /memory/maintenance/model`：支持 `{ clear: true }`、`{ mode: 'default' }` 或 `{ mode: 'route', provider, model, reasoningEffort? }`，保存前校验路由与档位，响应同上
   - `GET /memory/models?provider=&model=`：无 provider 返回 `{ providers }`；只有 provider 返回 `{ models }`；两者都有返回 `{ model }`（含 `id`、`name`、`efforts`、`defaultEffort`）
-  - `POST /memory/maintenance/plan` `{ root }` → `{ ok, planId, audit, proposals, modelError? }`；模型路由由 `host/model-settings.js` 在每次调用前重新解析：用户偏好（`<storageRoot>/preferences.json`）> 插件部署配置（`maintenanceProvider` + `maintenanceModel` + 可选 `maintenanceReasoningEffort`）> DSH 默认模型；所选路由失效时不静默回退，直接写入 `modelError`。`targets` 的 revision 由宿主按 `scope:file` 绑定到计划内部的隐藏快照，响应中的 `proposals[].targets` 不含 revision。计划保存在内存 Map（带时间戳），不自动应用。
+  - `POST /memory/maintenance/plan` `{ root }` → `{ ok, planId, audit, reviewed, proposals, model?, emptyReason?, modelError? }`；模型路由由 `host/model-settings.js` 在每次调用前重新解析：用户偏好（`<storageRoot>/preferences.json`）> 插件部署配置（`maintenanceProvider` + `maintenanceModel` + 可选 `maintenanceReasoningEffort`）> DSH 默认模型；所选路由失效时不静默回退，直接写入 `modelError`。`reviewed` 是 `{ memories, auditIssues, errors, warnings }`；没有 active on-file 记忆时跳过模型调用并返回 `emptyReason: "no-memories"`；模型调用成功但返回空提案时返回 `emptyReason: "model-empty"`；调用或解析失败时返回 `emptyReason: "model-error"`；`model` 是本次路由的 `{ provider, model, reasoningEffort?, source }`。`targets` 的 revision 由宿主按 `scope:file` 绑定到计划内部的隐藏快照，响应中的 `proposals[].targets` 不含 revision。计划保存在内存 Map（带时间戳），不自动应用。
   - `POST /memory/maintenance/apply` `{ root, planId, proposalIds }` → 先备份相关根，再逐条 `applyProposal`，重建索引、清缓存，返回 `{ ok, applied, skipped, errors }`。
 - HTTP 响应：成功 200 `{ ok: true, ... }`；业务失败 200 `{ ok: false, error, code? }`；非法方法 405；服务器异常 500 并 `logger.warn`。
 
@@ -208,7 +208,7 @@
   3. 逐行删除：显示 `bodyLines`，每行带删除按钮，调用 `/memory/file/line-delete`；常驻文件逐行删规则。
   4. 编辑：可改 title/description/tags/body；丢弃、恢复、删除到回收站。
   5. 关系图：内联 SVG 展示记忆节点与标签枢纽节点（标签为方形枢纽，记忆按类型着色为圆形）；确定性力导向布局使用空间网格分桶避免全对比较，种子由节点 id 哈希得到；支持拖拽节点固定、拖拽空白平移、滚轮与按钮缩放、适应画面、重新排布、搜索、标签突出、显示/隐藏无效记忆，位置按 `dsh-memory:graph:v2:<root.key>` 写入 localStorage；新记忆基于已保存邻居位置放置，已删除节点的位置会被清理并写回。
-  6. 整理：顶部选择整理模型与推理档位（继承插件设置、跟随 DSH 默认、指定 provider/model），显示下一次运行实际生效的路由和插件配置错误；运行结构检查、生成整理提案、勾选提案并应用；显示 rationale、目标文件、变更摘要、跳过与错误、备份提示。提案界面不显示内部 revision。
+  6. 整理：顶部选择整理模型与推理档位（继承插件设置、跟随 DSH 默认、指定 provider/model），显示下一次运行实际生效的路由和插件配置错误；运行结构检查、生成整理提案、勾选提案并应用；显示 rationale、目标文件、变更摘要、跳过与错误、备份提示。生成提案后显示审查记忆数、结构问题数、本次模型路由以及无提案时的原因（无记忆、模型返回空列表或调用/解析失败）。提案界面不显示内部 revision。
   7. 回收站：列出批次、恢复单条、清空。
 - 只用 `--dsw-alias-*` 主题变量；所有可见文案走 locale；加载中与失败要有提示。
 

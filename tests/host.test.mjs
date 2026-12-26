@@ -730,6 +730,9 @@ test('routes: graph merges scopes for project roots, audit works, maintenance pl
   assert.ok(plan.body.planId)
   assert.equal(plan.body.proposals.length, 0)
   assert.match(plan.body.modelError, /llm service/u)
+  assert.equal(plan.body.emptyReason, 'model-error')
+  assert.equal(plan.body.reviewed.memories, 2)
+  assert.equal(typeof plan.body.reviewed.auditIssues, 'number')
   assert.ok(plan.body.audit)
 
   // Apply a hand-built plan (the plan endpoint itself calls the model).
@@ -807,6 +810,15 @@ test('service: maintenance plan uses the configured route and reasoning effort',
   assert.equal(result.ok, true, JSON.stringify(result))
   assert.equal(result.modelError, undefined)
   assert.deepEqual(result.proposals, [])
+  assert.equal(result.emptyReason, 'model-empty')
+  assert.equal(result.reviewed.memories, 1)
+  assert.equal(typeof result.reviewed.auditIssues, 'number')
+  assert.deepEqual(result.model, {
+    provider: 'provider-a',
+    model: 'maintenance-model',
+    reasoningEffort: 'high',
+    source: 'deployment',
+  })
   assert.equal(calls.length, 1)
   assert.equal(calls[0].provider, 'provider-a')
   assert.equal(calls[0].model, 'maintenance-model')
@@ -830,6 +842,25 @@ test('service: maintenance plan uses the configured route and reasoning effort',
   assert.equal(failed.ok, true)
   assert.deepEqual(failed.proposals, [])
   assert.match(failed.modelError, /PI_AI_ERROR/u)
+  assert.equal(failed.emptyReason, 'model-error')
+  assert.equal(failed.model.provider, 'provider-a')
+})
+
+test('service: maintenance skips the model when there are no active memories to review', async (t) => {
+  const env = await makeEnv(t)
+  const llm = fakeModelLlm()
+  env.service.setLlm({
+    llm,
+    agentDefaultModel: { currentSelection: () => ({ provider: 'provider-a', model: 'default-model' }) },
+  })
+
+  const result = await env.service.planMaintenance('project:ws1')
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.deepEqual(result.proposals, [])
+  assert.equal(result.emptyReason, 'no-memories')
+  assert.equal(result.reviewed.memories, 0)
+  assert.equal(result.model, undefined)
+  assert.equal(llm.calls.length, 0, 'an empty maintenance scope must not call the model')
 })
 
 test('routes: unexpected service exception becomes 500 and is logged', async () => {
@@ -1763,6 +1794,7 @@ test('model settings: precedence, validation, clear and discovery', async (t) =>
   const noEffort = await env.service.setMaintenanceModel({ mode: 'route', provider: 'provider-a', model: 'model-a' })
   assert.equal(noEffort.ok, true)
   assert.equal(Object.hasOwn(noEffort.effective, 'reasoningEffort'), false)
+  await seedForRoutes(env)
   const noEffortPlan = await env.service.planMaintenance('project:ws1')
   assert.equal(noEffortPlan.ok, true, JSON.stringify(noEffortPlan))
   assert.equal(llm.calls.length, 1)
@@ -1811,6 +1843,7 @@ test('model settings: invalid saved preference and legacy deployment do not fall
   assert.equal(invalid.ok, true)
   assert.equal(invalid.effective, null)
   assert.match(invalid.effectiveError, /not available/u)
+  await seedForRoutes(env)
   const plan = await env.service.planMaintenance('project:ws1')
   assert.equal(plan.ok, true)
   assert.deepEqual(plan.proposals, [])

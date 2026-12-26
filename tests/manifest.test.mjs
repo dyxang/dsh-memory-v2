@@ -392,3 +392,15 @@ test('maintenance model card handles partial discovery failure and resets depend
   assert.ok(modelBody.includes("setEffort('')"));
   assert.ok(source.includes('function routeLabel('));
 });
+
+test('maintenance proposal UI reports reviewed scope, model route, and empty-result reasons', () => {
+  const source = readText('client.js');
+  assert.ok(source.includes('reviewed: payload.reviewed ?? null'));
+  assert.ok(source.includes('model: payload.model ?? null'));
+  assert.ok(source.includes('emptyReason: payload.emptyReason ?? null'));
+  assert.ok(source.includes("tr('maint.plan.reviewed'"));
+  assert.ok(source.includes("tr('maint.plan.modelUsed'"));
+  assert.ok(source.includes("'maint.plan.empty.noMemories'"));
+  assert.ok(source.includes("'maint.plan.empty.modelError'"));
+  assert.ok(source.includes("'maint.plan.empty.modelEmpty'"));
+});

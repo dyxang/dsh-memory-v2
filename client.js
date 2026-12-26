@@ -196,7 +196,7 @@ window.__ModuleLoader__.load({
         'maint.model.source.deployment': 'plugin configuration',
         'maint.model.source.dsh-default': 'DSH default',
         'maint.model.noEffort': 'model default',
-        'maint.intro': 'Maintenance is manual. The structural audit is read-only. Generating proposals calls the model once; nothing changes until you select proposals and apply them.',
+        'maint.intro': 'Maintenance is manual. The structural audit is read-only. Generating proposals calls the model once when there are active memories to review; nothing changes until you select proposals and apply them.',
         'maint.backupHint': 'Applying proposals first backs up both roots under .backup/<timestamp>-maintenance/.',
         'maint.audit.title': 'Structural audit',
         'maint.audit.run': 'Run audit',
@@ -207,11 +207,16 @@ window.__ModuleLoader__.load({
         'maint.audit.severity.error': 'Error',
         'maint.audit.severity.warn': 'Warning',
         'maint.plan.title': 'Maintenance proposals',
-        'maint.plan.run': 'Generate proposals (calls the model)',
+        'maint.plan.run': 'Generate proposals',
         'maint.plan.loading': 'Generating proposals…',
         'maint.plan.error': 'Could not generate proposals: {error}',
         'maint.plan.modelError': 'Model notice: {error}',
         'maint.plan.empty': 'The model returned no proposals.',
+        'maint.plan.reviewed': 'Reviewed {memories} active memories and {issues} audit issues.',
+        'maint.plan.modelUsed': 'Model: {provider}/{model} ({effort})',
+        'maint.plan.empty.noMemories': 'There are no active on-file memories in this root, so the model was not called.',
+        'maint.plan.empty.modelError': 'No usable proposals were generated; see the model notice above.',
+        'maint.plan.empty.modelEmpty': 'The model reviewed {memories} memories and {issues} audit issues and returned an empty proposals array; it suggests no changes.',
         'maint.plan.count': '{count} proposals',
         'maint.plan.selectAll': 'Select all',
         'maint.plan.clearAll': 'Clear selection',
@@ -412,7 +417,7 @@ window.__ModuleLoader__.load({
         'maint.model.source.deployment': '插件配置',
         'maint.model.source.dsh-default': 'DSH 默认',
         'maint.model.noEffort': '模型默认',
-        'maint.intro': '整理由你手动触发。结构检查只读；生成提案会调用一次模型；在你勾选并应用前不会改动任何文件。',
+        'maint.intro': '整理由你手动触发。结构检查只读；有可整理的激活按需记忆时，生成提案会调用一次模型；在你勾选并应用前不会改动任何文件。',
         'maint.backupHint': '应用提案前会先把两个根备份到 .backup/<时间戳>-maintenance/。',
         'maint.audit.title': '结构检查',
         'maint.audit.run': '运行结构检查',
@@ -423,11 +428,16 @@ window.__ModuleLoader__.load({
         'maint.audit.severity.error': '错误',
         'maint.audit.severity.warn': '警告',
         'maint.plan.title': '整理提案',
-        'maint.plan.run': '生成整理提案（调用模型）',
+        'maint.plan.run': '生成整理提案',
         'maint.plan.loading': '正在生成提案…',
         'maint.plan.error': '生成提案失败：{error}',
         'maint.plan.modelError': '模型提示：{error}',
         'maint.plan.empty': '模型没有返回提案。',
+        'maint.plan.reviewed': '已审查 {memories} 条激活按需记忆和 {issues} 个结构问题。',
+        'maint.plan.modelUsed': '本次模型：{provider}/{model}（{effort}）',
+        'maint.plan.empty.noMemories': '这个根下没有可整理的激活按需记忆，模型未调用。',
+        'maint.plan.empty.modelError': '未生成可用提案，原因见上方模型提示。',
+        'maint.plan.empty.modelEmpty': '模型审查了 {memories} 条记忆和 {issues} 个结构问题后返回空提案，没有建议改动。',
         'maint.plan.count': '{count} 条提案',
         'maint.plan.selectAll': '全选',
         'maint.plan.clearAll': '清空选择',
@@ -2564,7 +2574,14 @@ window.__ModuleLoader__.load({
         try {
           const payload = await postJson(API.maintenancePlan, { root: root.key });
           const proposals = Array.isArray(payload.proposals) ? payload.proposals : [];
-          setPlan({ planId: payload.planId, proposals, modelError: payload.modelError ?? null });
+          setPlan({
+            planId: payload.planId,
+            proposals,
+            modelError: payload.modelError ?? null,
+            reviewed: payload.reviewed ?? null,
+            model: payload.model ?? null,
+            emptyReason: payload.emptyReason ?? null,
+          });
           if (payload.audit && typeof payload.audit === 'object') {
             setAudit({
               issues: Array.isArray(payload.audit.issues) ? payload.audit.issues : [],
@@ -2659,6 +2676,25 @@ window.__ModuleLoader__.load({
 
       const proposals = Array.isArray(plan?.proposals) ? plan.proposals : [];
       const selectedCount = proposals.filter((proposal) => selected[String(proposal.id)] === true).length;
+      const planReviewed = plan?.reviewed ?? null;
+      const planModel = plan?.model ?? null;
+      let planEmptyReason = null;
+      if (plan !== null) {
+        if (plan.emptyReason !== null && plan.emptyReason !== undefined) planEmptyReason = plan.emptyReason;
+        else if (plan.modelError) planEmptyReason = 'model-error';
+        else if (planReviewed !== null) planEmptyReason = 'model-empty';
+      }
+      let planEmptyMessage = tr('maint.plan.empty');
+      if (planEmptyReason === 'no-memories') {
+        planEmptyMessage = tr('maint.plan.empty.noMemories');
+      } else if (planEmptyReason === 'model-error') {
+        planEmptyMessage = tr('maint.plan.empty.modelError');
+      } else if (planEmptyReason === 'model-empty') {
+        planEmptyMessage = tr('maint.plan.empty.modelEmpty', {
+          memories: planReviewed?.memories ?? 0,
+          issues: planReviewed?.auditIssues ?? 0,
+        });
+      }
 
       const planSection = h('div', { style: cardStyle },
         h('div', { style: titleStyle }, tr('maint.plan.title')),
@@ -2679,8 +2715,21 @@ window.__ModuleLoader__.load({
               plan.modelError !== null && plan.modelError !== undefined
                 ? h('div', { style: { ...warnTextStyle, marginBottom: 8 } }, tr('maint.plan.modelError', { error: String(plan.modelError) }))
                 : null,
+              planReviewed !== null
+                ? h('div', { style: { ...labelStyle, marginBottom: 4 } }, tr('maint.plan.reviewed', {
+                    memories: planReviewed.memories ?? 0,
+                    issues: planReviewed.auditIssues ?? 0,
+                  }))
+                : null,
+              planModel !== null
+                ? h('div', { style: { ...labelStyle, marginBottom: 8 } }, tr('maint.plan.modelUsed', {
+                    provider: String(planModel.provider ?? ''),
+                    model: String(planModel.model ?? ''),
+                    effort: planModel.reasoningEffort ?? tr('maint.model.noEffort'),
+                  }))
+                : null,
               proposals.length === 0
-                ? h('div', { style: labelStyle }, tr('maint.plan.empty'))
+                ? h('div', { style: labelStyle }, planEmptyMessage)
                 : h('div', null,
                     h('div', { style: { ...rowStyle, marginBottom: 8 } },
                       h('span', { style: { ...labelStyle, marginRight: 'auto' } }, tr('maint.plan.count', { count: proposals.length })),

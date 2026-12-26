@@ -428,24 +428,47 @@ export class MemoryService {
         `${entry.scope}:${entry.file}`,
         typeof entry.revision === 'string' ? entry.revision : '',
       ]))
+      const reviewed = {
+        memories: memories.length,
+        auditIssues: Array.isArray(audit.issues) ? audit.issues.length : 0,
+        errors: audit.counts?.errors ?? 0,
+        warnings: audit.counts?.warnings ?? 0,
+      }
       let proposals = []
       let modelError
-      try {
-        const text = await this._requestModel(prompt)
-        const parsed = parseMaintenanceResponse(text)
-        proposals = (Array.isArray(parsed.proposals) ? parsed.proposals : []).map((proposal) => ({
-          ...proposal,
-          targets: (Array.isArray(proposal.targets) ? proposal.targets : []).map((target) => ({
-            ...target,
-            revision: revisions.get(`${target.scope}:${target.file}`) ?? '',
-          })),
-        }))
-        const parseErrors = Array.isArray(parsed.errors) ? parsed.errors : []
-        if (parseErrors.length > 0) {
-          modelError = parseErrors.map((error) => (typeof error === 'string' ? error : String(error?.message ?? JSON.stringify(error)))).join('; ')
+      let model
+      let emptyReason
+      if (memories.length === 0) {
+        emptyReason = 'no-memories'
+      } else {
+        try {
+          const text = await this._requestModel(prompt, (route) => {
+            model = {
+              provider: route.provider,
+              model: route.model,
+              ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
+              source: route.source,
+            }
+          })
+          const parsed = parseMaintenanceResponse(text)
+          proposals = (Array.isArray(parsed.proposals) ? parsed.proposals : []).map((proposal) => ({
+            ...proposal,
+            targets: (Array.isArray(proposal.targets) ? proposal.targets : []).map((target) => ({
+              ...target,
+              revision: revisions.get(`${target.scope}:${target.file}`) ?? '',
+            })),
+          }))
+          const parseErrors = Array.isArray(parsed.errors) ? parsed.errors : []
+          if (parseErrors.length > 0) {
+            modelError = parseErrors.map((error) => (typeof error === 'string' ? error : String(error?.message ?? JSON.stringify(error)))).join('; ')
+          }
+          if (proposals.length === 0) {
+            emptyReason = modelError === undefined ? 'model-empty' : 'model-error'
+          }
+        } catch (error) {
+          modelError = error instanceof Error ? error.message : String(error)
+          emptyReason = 'model-error'
         }
-      } catch (error) {
-        modelError = error instanceof Error ? error.message : String(error)
       }
       this._prunePlans()
       const planId = `plan-${Date.now().toString(36)}-${++this.planSeq}`
@@ -466,7 +489,10 @@ export class MemoryService {
         root: desc.key,
         planId,
         audit,
+        reviewed,
         proposals: publicProposals,
+        ...(model === undefined ? {} : { model }),
+        ...(emptyReason === undefined ? {} : { emptyReason }),
         ...(modelError === undefined ? {} : { modelError }),
       }
     })
@@ -798,12 +824,13 @@ export class MemoryService {
     }
   }
 
-  async _requestModel(prompt) {
+  async _requestModel(prompt, onRoute) {
     const llm = this.llm
     if (llm === undefined || llm === null || typeof llm.stream !== 'function') {
       throw memoryError('MEMORY_MODEL_UNAVAILABLE', 'the llm service is not available')
     }
     const route = await this.modelSettings.resolveRoute()
+    if (typeof onRoute === 'function') onRoute(route)
     const options = {
       provider: route.provider,
       model: route.model,
