@@ -20,7 +20,9 @@
   injectRules: true,
   injectIndex: true,
   allowMemoryWrites: true,
+  maintenanceProvider: '',
   maintenanceModel: '',
+  maintenanceReasoningEffort: '',
   alwaysOnUserLines: 40,
   alwaysOnUserChars: 4000,
   alwaysOnProjectLines: 20,
@@ -96,6 +98,7 @@
   - `isolated` 是激活节点中既无 link/反链也无共享标签的 id 数组。
 - `neighborsFor(graph, nodeId, { limit = 20 } = {})` → `{ outLinks, backlinks, sameTag, totals }`，都是指针对象 `{ id, file, scope, name, title, description, type, layer, tags, status }`，不返回 body。
 - `danglingLinks(graph, entries)` → `[{ from, target, scope }]`。
+- `buildGraphView({ userEntries, projectEntries })` → 设置页展示图：每条被至少两条记忆共享的标签只生成一个 `{ id: 'tag:<tag>', kind: 'tag', label, count }` 枢纽节点，记忆节点带 `kind: 'memory'`；保留 link 与 supersedes 边，共享标签改为 memory → tag 归属边，不再生成两两完全图边；单条记忆独有的标签不画枢纽，避免把孤立记忆画成相连；`isolated` 是无任何边的记忆节点 id。语义图 `buildGraph` 保持不变，供工具邻居查询。
 
 ### `src/audit.js`
 
@@ -105,19 +108,27 @@
 
 ### `src/layers.js`
 
-- `formatPromptView({ user, project, limits })`，`user/project = { alwaysOnRules, indexLines }`（indexLines 是 `MEMORY.md` 的非空行数组）
-  - 输出：`## Always on — how you work`（`### User — all workspaces` 与 `### This workspace` 小节，按各 scope 行/字符预算截断并附提示）；`## On file — read a body when its topic comes up`（user 行加 `[user] ` 前缀，project 行原样；合并 200 行/25000 字符预算，截断附提示）。
 - `alwaysOnUsage(lines, limits)` → `{ lines, chars, lineLimit, charLimit, overBudget }`
+- 提示文本渲染已迁移到 `src/agent-view.js`，旧的 `formatPromptView` 已删除，避免两套渲染分叉。
+
+### `src/agent-view.js`
+
+- `formatAgentPromptView({ user, project, limits, includeRules, includeIndex })`：生成模型可见的最小提示投影。
+  - `user/project = { alwaysOnRules, entries }`，`entries` 是存储条目的元数据加正文。
+  - 常驻规则逐行注入并按各 scope 行/字符预算截断，截断提示只让用户去 Memory 设置管理。
+  - 按需记忆只输出 `name — description #tag...`，user 加 `[user] ` 前缀；不输出标题、类型、层、状态、日期、路径、revision 或正文。
+  - 标题为 `## On file — descriptions for recall`；截断提示引导模型调用 `memory list` 查看，不含内部存储信息。
 
 ### `src/prompt.js`
 
-- `buildMemoryContent({ userRoot, projectRoot, limits })` → 英文 Memory 规则段：两个根路径、字段、三维含义、标签与 `[[name]]` 链接、预算、写入闸门、工具动作、不能编辑 `MEMORY.md`、模型只能丢弃不能删除。保持简洁。
-- `buildMaintenancePrompt({ memories, audit, limits })` → `{ system, user }`；要求模型只输出 JSON：`{ "proposals": [{ id, kind, scope, targets: [{ file, scope, revision }], rationale, changes }] }`，`kind` ∈ `update | retag | link | merge | discard | delete | move-scope`；`changes` 可含 `title/description/tags/body/toScope`；只基于给定记忆，不编造事实。
+- `buildMemoryContent()` → 简短英文策略段：scope、always-on/on-file、关联方式、不要直接改文件、预算由工具强制；不含根路径、预算数字、frontmatter 字段清单或动作列表。
+- `buildMaintenancePrompt({ memories, audit, limits })` → `{ system, user }`；要求模型只输出 JSON：`{ "proposals": [{ id, kind, scope, targets: [{ file, scope }], rationale, changes }] }`，`kind` ∈ `update | retag | link | merge | discard | delete | move-scope`；`changes` 可含 `title/description/tags/body/toScope`；只基于给定记忆，不编造事实。
+  - 整理输入只包含 active 的 on-file 记忆，字段只有 scope、file、title、description、type、tags、body；不包含 revision、created、updated、status。常驻文件不进入整理提案。
 - `parseMaintenanceResponse(text)` → 容错提取第一个 JSON 对象并校验 `proposals` 数组，返回 `{ proposals, errors }`；解析失败返回 `proposals: []` 与错误。
 
 ### `src/maintenance.js`
 
-- `applyProposal(proposal, { userStore, projectStore })` → 执行单条提案，返回 `{ ok, applied?, skipped?, error? }`；按 targets 的 `revision` 做乐观校验，过期返回 `skipped`；kind 语义见下。
+- `applyProposal(proposal, { userStore, projectStore })` → 执行单条提案，返回 `{ ok, applied?, skipped?, error? }`；按 targets 的 `revision` 做乐观校验，过期返回 `skipped`。revision 由宿主在 `planMaintenance` 生成计划时按 `scope:file` 绑定到隐藏快照，模型提示与返回都不携带 revision；目标为 `always-on.md` 的提案直接拒绝。kind 语义见下。
   - `update` / `retag` / `link`：对 `targets[0]` 调 `updateFile`，`changes` 传 title/description/tags/body。
   - `merge`：`targets[0]` 是保留文件，其余为被合并文件；更新保留文件，然后把其余文件置 `invalid`。
   - `discard`：所有 targets 置 `invalid`。
@@ -152,7 +163,11 @@
 ### `host/tool.js`
 
 - `createMemoryTool({ registry, config, logger })`，动作与返回见 `docs/memory-format.md` 第 9 节；参数错误与业务错误返回 `{ ok: false, action, error }`，不抛；意外异常记 `logger.warn` 后同通道返回。
-- `read` 用 `neighborsFor` 返回邻居指针；`add`/`update` 前检查预算并返回 `alwaysOn` 或 `index` 用量；`add` 支持 `supersedes` 并把旧记忆置 invalid；`discard` 拒绝常驻文件；`audit` 调用 core 审计。
+- 动作只有 `list / read / add / update / search / discard`，没有 `audit`；工具参数与文本输出不暴露 revision 或内部路径。
+- `read` 默认只返回 file、scope、title、description、tags、body，传 `related: true` 才用 `neighborsFor` 附带 links/backlinks/sameTag 名称指针。
+- `update`、`discard` 不需要模型传版本号：使用宿主读到的 revision，遇到 `MEMORY_STALE` 最多重读重试 4 次；锚点缺失或重复匹配返回 `MEMORY_ANCHOR`；重复丢弃返回 `alreadyInvalid: true` 且不重写文件。
+- `add`/`update` 前检查预算并返回 `alwaysOn` 或 `index` 用量；`add` 支持 `supersedes` 并把旧记忆置 invalid；`discard` 拒绝常驻文件。
+- `renderResult` 输出紧凑文本：`read` 依次输出作用域与文件名、标题、描述、`tags:` 行、空行和正文，不重复字段；关系只在请求时输出。
 
 ### `host/permission.js`
 
@@ -164,7 +179,7 @@
 
 ### `host/service.js` + `host/routes.js`
 
-- `MemoryService` 提供 UI 操作，全部返回 JSON 友好对象；`routes.js` 注册回环 HTTP 路由，全部先过 `ctx.connection.requestRejection(req)`。
+- `MemoryService` 提供 UI 操作，全部返回 JSON 友好对象；`routes.js` 通过 `ctx.webServer.register` 注册回环 HTTP 路由，统一使用宿主 `auth: 'required'` 鉴权，不自行做请求来源检查。
 - 根选择：`root=user` 或 `root=project:<workspaceId>` 或 `root=session:<sessionId>`；`/memory/status` 返回可用根列表（user 根 + workspaceRegistry.list() 的工作区 + 已有会话上下文）。
 - 路由：
   - `GET /memory/status` → `{ ok, storageRoot, roots: [{ key, scope, rootDir, label }] }`
@@ -174,9 +189,12 @@
   - `POST /memory/file/line-delete` `{ root, file, line, expectedRevision? }`（`line` 为 `bodyLines` 的 0 起 index）
   - `POST /memory/file/discard`、`/memory/file/restore`、`/memory/file/delete`
   - `GET /memory/trash?root=`、`POST /memory/trash/restore`、`POST /memory/trash/empty`
-  - `GET /memory/graph?root=`（project 根返回 user+project 合并视图；user 根只返回 user）
+  - `GET /memory/graph?root=`（project 根返回 user+project 合并视图；user 根只返回 user；使用 `buildGraphView`，标签是枢纽节点）
   - `GET /memory/audit?root=`
-  - `POST /memory/maintenance/plan` `{ root }` → `{ ok, planId, audit, proposals, modelError? }`；调用 `ctx.llm.stream`，模型取 `agentDefaultModel.currentSelection()`，`config.maintenanceModel` 非空时覆盖 model。计划保存在内存 Map（带时间戳），不自动应用。
+  - `GET /memory/maintenance/model` → `{ ok, preference, deployment, effective, preferenceError?, deploymentError?, effectiveError? }`，`effective.source` 为 `preference | preference-default | deployment | dsh-default`
+  - `POST /memory/maintenance/model`：支持 `{ clear: true }`、`{ mode: 'default' }` 或 `{ mode: 'route', provider, model, reasoningEffort? }`，保存前校验路由与档位，响应同上
+  - `GET /memory/models?provider=&model=`：无 provider 返回 `{ providers }`；只有 provider 返回 `{ models }`；两者都有返回 `{ model }`（含 `id`、`name`、`efforts`、`defaultEffort`）
+  - `POST /memory/maintenance/plan` `{ root }` → `{ ok, planId, audit, proposals, modelError? }`；模型路由由 `host/model-settings.js` 在每次调用前重新解析：用户偏好（`<storageRoot>/preferences.json`）> 插件部署配置（`maintenanceProvider` + `maintenanceModel` + 可选 `maintenanceReasoningEffort`）> DSH 默认模型；所选路由失效时不静默回退，直接写入 `modelError`。`targets` 的 revision 由宿主按 `scope:file` 绑定到计划内部的隐藏快照，响应中的 `proposals[].targets` 不含 revision。计划保存在内存 Map（带时间戳），不自动应用。
   - `POST /memory/maintenance/apply` `{ root, planId, proposalIds }` → 先备份相关根，再逐条 `applyProposal`，重建索引、清缓存，返回 `{ ok, applied, skipped, errors }`。
 - HTTP 响应：成功 200 `{ ok: true, ... }`；业务失败 200 `{ ok: false, error, code? }`；非法方法 405；服务器异常 500 并 `logger.warn`。
 
@@ -189,8 +207,8 @@
   2. 记忆列表与筛选（作用域、状态、类型、注入层、标签、搜索）；选中后展示详情。
   3. 逐行删除：显示 `bodyLines`，每行带删除按钮，调用 `/memory/file/line-delete`；常驻文件逐行删规则。
   4. 编辑：可改 title/description/tags/body；丢弃、恢复、删除到回收站。
-  5. 关系图：内联 SVG 画节点和三类边，激活实线、丢弃虚线，点击节点跳到记忆。
-  6. 整理：运行结构检查、生成整理提案、勾选提案并应用；显示 rationale、目标、变更摘要、跳过与错误、备份提示。
+  5. 关系图：内联 SVG 展示记忆节点与标签枢纽节点（标签为方形枢纽，记忆按类型着色为圆形）；确定性力导向布局使用空间网格分桶避免全对比较，种子由节点 id 哈希得到；支持拖拽节点固定、拖拽空白平移、滚轮与按钮缩放、适应画面、重新排布、搜索、标签突出、显示/隐藏无效记忆，位置按 `dsh-memory:graph:v2:<root.key>` 写入 localStorage；新记忆基于已保存邻居位置放置，已删除节点的位置会被清理并写回。
+  6. 整理：顶部选择整理模型与推理档位（继承插件设置、跟随 DSH 默认、指定 provider/model），显示下一次运行实际生效的路由和插件配置错误；运行结构检查、生成整理提案、勾选提案并应用；显示 rationale、目标文件、变更摘要、跳过与错误、备份提示。提案界面不显示内部 revision。
   7. 回收站：列出批次、恢复单条、清空。
 - 只用 `--dsw-alias-*` 主题变量；所有可见文案走 locale；加载中与失败要有提示。
 

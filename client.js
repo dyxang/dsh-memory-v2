@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
   id: '@dyxang/dsh-memory-v2',
   factory(require) {
     const React = require('react');
-    const { useCallback, useEffect, useMemo, useState } = React;
+    const { useCallback, useEffect, useMemo, useRef, useState } = React;
     const h = React.createElement;
 
     /** Locale namespace owned by this plugin. */
@@ -37,6 +37,8 @@ window.__ModuleLoader__.load({
       audit: '/memory/audit',
       maintenancePlan: '/memory/maintenance/plan',
       maintenanceApply: '/memory/maintenance/apply',
+      maintenanceModel: '/memory/maintenance/model',
+      models: '/memory/models',
     };
 
     const DICTIONARIES = {
@@ -145,17 +147,55 @@ window.__ModuleLoader__.load({
         'graph.loading': 'Loading graph…',
         'graph.error': 'Could not load graph: {error}',
         'graph.empty': 'No memories to draw.',
-        'graph.hint': 'Click a node to open its memory. Solid lines connect active memories; dashed lines involve discarded memories.',
+        'graph.hint': 'Drag a node to pin it, drag the background to pan, and use the wheel or buttons to zoom. Tag hubs group memories that share a tag; click a tag to focus its group.',
         'graph.note.user': 'User view shows user memories only.',
         'graph.note.project': 'Project view merges user and project memories.',
         'graph.isolated': 'Isolated active nodes: {count}',
         'graph.legend': 'Legend',
-        'graph.legend.tag': 'Shared tag',
+        'graph.legend.tag': 'Tag hub',
         'graph.legend.link': 'Link [[name]]',
         'graph.legend.supersedes': 'Supersedes',
         'graph.legend.active': 'Active (solid)',
         'graph.legend.invalid': 'Discarded (dashed)',
         'graph.nodeAria': 'Open memory {title}',
+        'graph.tagAria': 'Focus tag {tag}',
+        'graph.search': 'Filter by title, tag, or file',
+        'graph.searchEmpty': 'No nodes match this filter.',
+        'graph.showInvalid': 'Show discarded',
+        'graph.zoomIn': 'Zoom in',
+        'graph.zoomOut': 'Zoom out',
+        'graph.fit': 'Fit graph',
+        'graph.reset': 'Lay out again',
+        'graph.tags': '{count} shared tags',
+        'graph.relations': 'Links and replacements',
+        'maint.model.title': 'Maintenance model',
+        'maint.model.intro': 'Choose which model reviews memories and generates proposals. The selection is read before every run.',
+        'maint.model.mode': 'Model source',
+        'maint.model.inherit': 'Use plugin setting',
+        'maint.model.default': 'Follow the DSH default model',
+        'maint.model.route': 'Choose a model',
+        'maint.model.provider': 'Provider',
+        'maint.model.chooseProvider': 'Choose a provider',
+        'maint.model.model': 'Model',
+        'maint.model.chooseModel': 'Choose a model',
+        'maint.model.effort': 'Reasoning effort',
+        'maint.model.modelDefault': 'Model default',
+        'maint.model.defaultEffort': 'Model default ({effort})',
+        'maint.model.loadError': 'Could not load model choices: {error}',
+        'maint.model.saveError': 'Could not save the model choice: {error}',
+        'maint.model.save': 'Save model choice',
+        'maint.model.saving': 'Saving…',
+        'maint.model.saved': 'Saved. The next run uses this choice.',
+        'maint.model.effective': 'Next run',
+        'maint.model.effectiveError': 'This choice cannot run: {error}',
+        'maint.model.deployment': 'Plugin setting',
+        'maint.model.deploymentError': 'Plugin setting error: {error}',
+        'maint.model.none': 'No model is available.',
+        'maint.model.source.preference': 'saved above',
+        'maint.model.source.preference-default': 'saved above, following the DSH default',
+        'maint.model.source.deployment': 'plugin configuration',
+        'maint.model.source.dsh-default': 'DSH default',
+        'maint.model.noEffort': 'model default',
         'maint.intro': 'Maintenance is manual. The structural audit is read-only. Generating proposals calls the model once; nothing changes until you select proposals and apply them.',
         'maint.backupHint': 'Applying proposals first backs up both roots under .backup/<timestamp>-maintenance/.',
         'maint.audit.title': 'Structural audit',
@@ -323,17 +363,55 @@ window.__ModuleLoader__.load({
         'graph.loading': '正在加载关系图…',
         'graph.error': '无法加载关系图：{error}',
         'graph.empty': '没有可绘制的记忆。',
-        'graph.hint': '点击节点打开对应记忆。实线连接激活记忆，虚线涉及已丢弃记忆。',
+        'graph.hint': '拖动节点可固定位置，拖动空白可平移，滚轮或按钮可缩放。标签枢纽把共享同一标签的记忆归为一组，点击标签可突出该组。',
         'graph.note.user': '用户视图仅显示用户记忆。',
         'graph.note.project': '项目视图合并显示用户与项目记忆。',
         'graph.isolated': '孤立激活节点：{count}',
         'graph.legend': '图例',
-        'graph.legend.tag': '同类边',
+        'graph.legend.tag': '标签枢纽',
         'graph.legend.link': '引用边 [[name]]',
         'graph.legend.supersedes': '替代边',
         'graph.legend.active': '激活（实线）',
         'graph.legend.invalid': '已丢弃（虚线）',
         'graph.nodeAria': '打开记忆 {title}',
+        'graph.tagAria': '突出标签 {tag} 的相关记忆',
+        'graph.search': '按标题、标签或文件名筛选',
+        'graph.searchEmpty': '没有符合筛选条件的节点。',
+        'graph.showInvalid': '显示已丢弃',
+        'graph.zoomIn': '放大',
+        'graph.zoomOut': '缩小',
+        'graph.fit': '适应画面',
+        'graph.reset': '重新排布',
+        'graph.tags': '{count} 个共享标签',
+        'graph.relations': '引用与替代关系',
+        'maint.model.title': '整理模型',
+        'maint.model.intro': '选择审查记忆并生成整理提案的模型。每次运行前都会重新读取这一选择。',
+        'maint.model.mode': '模型来源',
+        'maint.model.inherit': '使用插件设置',
+        'maint.model.default': '跟随 DSH 默认模型',
+        'maint.model.route': '指定模型',
+        'maint.model.provider': '服务提供方',
+        'maint.model.chooseProvider': '选择服务提供方',
+        'maint.model.model': '模型',
+        'maint.model.chooseModel': '选择模型',
+        'maint.model.effort': '推理档位',
+        'maint.model.modelDefault': '模型默认',
+        'maint.model.defaultEffort': '模型默认（{effort}）',
+        'maint.model.loadError': '无法读取可选模型：{error}',
+        'maint.model.saveError': '保存模型选择失败：{error}',
+        'maint.model.save': '保存模型选择',
+        'maint.model.saving': '正在保存…',
+        'maint.model.saved': '已保存，下一次运行使用这一选择。',
+        'maint.model.effective': '下一次运行',
+        'maint.model.effectiveError': '当前选择无法运行：{error}',
+        'maint.model.deployment': '插件配置',
+        'maint.model.deploymentError': '插件配置有误：{error}',
+        'maint.model.none': '没有可用的模型。',
+        'maint.model.source.preference': '上方保存的选择',
+        'maint.model.source.preference-default': '上方保存的选择，跟随 DSH 默认',
+        'maint.model.source.deployment': '插件配置',
+        'maint.model.source.dsh-default': 'DSH 默认',
+        'maint.model.noEffort': '模型默认',
         'maint.intro': '整理由你手动触发。结构检查只读；生成提案会调用一次模型；在你勾选并应用前不会改动任何文件。',
         'maint.backupHint': '应用提案前会先把两个根备份到 .backup/<时间戳>-maintenance/。',
         'maint.audit.title': '结构检查',
@@ -1412,52 +1490,533 @@ window.__ModuleLoader__.load({
         linksSection);
     }
 
+    const GRAPH_WIDTH = 960;
+    const GRAPH_HEIGHT = 620;
+    const GRAPH_MARGIN = 34;
+    const GRAPH_CELL = 120;
+
+    function graphHash(text) {
+      let value = 2166136261;
+      const input = String(text);
+      for (let i = 0; i < input.length; i += 1) {
+        value ^= input.charCodeAt(i);
+        value = Math.imul(value, 16777619);
+      }
+      return value >>> 0;
+    }
+
+    function graphLabel(node) {
+      if (node && node.kind === 'tag') return '#' + String(node.label || '');
+      const title = node && typeof node.title === 'string' ? node.title.trim() : '';
+      const name = node && typeof node.name === 'string' ? node.name.trim() : '';
+      return title || name || (node && typeof node.file === 'string' ? node.file.replace(/\.md$/i, '') : '');
+    }
+
+    function graphRadius(node, degree) {
+      if (node.kind === 'tag') return 11;
+      return Math.min(20, 8 + Math.sqrt(Math.max(0, degree)) * 2.2);
+    }
+
+    function graphCharWidth(char) {
+      const code = char.codePointAt(0) || 0;
+      const wide = (code >= 0x2e80 && code <= 0xa4cf)
+        || (code >= 0xac00 && code <= 0xd7a3)
+        || (code >= 0xf900 && code <= 0xfaff)
+        || (code >= 0xfe30 && code <= 0xfe4f)
+        || (code >= 0xff00 && code <= 0xff60)
+        || (code >= 0xffe0 && code <= 0xffe6);
+      return wide ? 11 : 6.2;
+    }
+
+    function graphTextWidth(text) {
+      let width = 0;
+      for (const char of String(text)) width += graphCharWidth(char);
+      return width;
+    }
+
+    function clipGraphLabel(label, maxWidth = 184) {
+      const chars = Array.from(String(label));
+      const ellipsis = '…';
+      let out = '';
+      let width = 0;
+      for (const char of chars) {
+        const next = width + graphCharWidth(char);
+        if (next > maxWidth - graphCharWidth(ellipsis)) return out + ellipsis;
+        out += char;
+        width = next;
+      }
+      return out;
+    }
+
+    function memoryNodeStroke(node) {
+      if (node.type === 'procedural') return 'var(--dsw-alias-state-warn-primary)';
+      if (node.type === 'episodic') return 'var(--dsw-alias-label-secondary)';
+      return 'var(--dsw-alias-state-business-primary)';
+    }
+
+    function visibleGraphNodes(graph, showInvalid) {
+      const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
+      const nodeById = new Map(nodes.map((node) => [node.id, node]));
+      const memoryIds = new Set();
+      for (const node of nodes) {
+        if (node.kind === 'tag') continue;
+        if (!showInvalid && node.status !== 'active') continue;
+        memoryIds.add(node.id);
+      }
+      const linkedTags = new Set();
+      for (const edge of Array.isArray(graph?.edges) ? graph.edges : []) {
+        if (nodeById.get(edge.target)?.kind === 'tag' && memoryIds.has(edge.source)) linkedTags.add(edge.target);
+      }
+      return nodes.filter((node) => node.kind === 'tag' ? linkedTags.has(node.id) : memoryIds.has(node.id));
+    }
+
+    function graphNeighbors(graph, id) {
+      const set = new Set([id]);
+      for (const edge of Array.isArray(graph?.edges) ? graph.edges : []) {
+        if (edge.source === id) set.add(edge.target);
+        else if (edge.target === id) set.add(edge.source);
+      }
+      return set;
+    }
+
+    function computeGraphPositions(graph) {
+      const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
+      const edges = Array.isArray(graph?.edges) ? graph.edges : [];
+      const degree = new Map();
+      for (const edge of edges) {
+        degree.set(edge.source, (degree.get(edge.source) || 0) + 1);
+        degree.set(edge.target, (degree.get(edge.target) || 0) + 1);
+      }
+      const connected = nodes.filter((node) => (degree.get(node.id) || 0) > 0);
+      const isolated = nodes.filter((node) => (degree.get(node.id) || 0) === 0);
+      const positions = {};
+      const mainBottom = GRAPH_HEIGHT - 158;
+      const cx = GRAPH_WIDTH / 2;
+      const cy = (GRAPH_MARGIN + mainBottom) / 2;
+      const state = new Map();
+      connected.forEach((node, index) => {
+        let seed = graphHash(node.id);
+        const next = () => {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          return seed / 4294967296;
+        };
+        const angle = index * 2.399963229728653 + (next() - 0.5) * 0.45;
+        const radius = 34 + Math.sqrt(index + 1) * 24 * (0.8 + next() * 0.35);
+        state.set(node.id, {
+          x: Math.max(GRAPH_MARGIN, Math.min(GRAPH_WIDTH - GRAPH_MARGIN, cx + Math.cos(angle) * radius)),
+          y: Math.max(GRAPH_MARGIN, Math.min(mainBottom, cy + Math.sin(angle) * radius * 0.68)),
+        });
+      });
+      const ideal = (kind) => kind === 'tag' ? 72 : (kind === 'link' ? 86 : 92);
+      const indexById = new Map(connected.map((node, index) => [node.id, index]));
+      for (let iteration = 0; iteration < 170; iteration += 1) {
+        const move = new Map();
+        for (const node of connected) move.set(node.id, { x: 0, y: 0 });
+        const grid = new Map();
+        for (const node of connected) {
+          const point = state.get(node.id);
+          const key = Math.floor(point.x / GRAPH_CELL) + ':' + Math.floor(point.y / GRAPH_CELL);
+          const bucket = grid.get(key);
+          if (bucket === undefined) grid.set(key, [node]);
+          else bucket.push(node);
+        }
+        for (const node of connected) {
+          const a = state.get(node.id);
+          const i = indexById.get(node.id);
+          const cellX = Math.floor(a.x / GRAPH_CELL);
+          const cellY = Math.floor(a.y / GRAPH_CELL);
+          for (let offsetX = -1; offsetX <= 1; offsetX += 1) {
+            for (let offsetY = -1; offsetY <= 1; offsetY += 1) {
+              const bucket = grid.get((cellX + offsetX) + ':' + (cellY + offsetY));
+              if (bucket === undefined) continue;
+              for (const other of bucket) {
+                const j = indexById.get(other.id);
+                if (j <= i) continue;
+                const b = state.get(other.id);
+                if (!a || !b) continue;
+                let dx = a.x - b.x;
+                let dy = a.y - b.y;
+                let distance = Math.sqrt(dx * dx + dy * dy);
+                if (distance < 0.01) {
+                  dx = ((i + 1) * 0.37) - ((j + 1) * 0.11);
+                  dy = ((j + 1) * 0.31) - ((i + 1) * 0.17);
+                  distance = Math.sqrt(dx * dx + dy * dy) || 1;
+                }
+                const force = 4800 / Math.max(distance * distance, 90) + (distance < 43 ? (43 - distance) * 0.11 : 0);
+                const fx = (dx / distance) * force;
+                const fy = (dy / distance) * force;
+                const ma = move.get(node.id);
+                const mb = move.get(other.id);
+                ma.x += fx; ma.y += fy; mb.x -= fx; mb.y -= fy;
+              }
+            }
+          }
+        }
+        for (const edge of edges) {
+          const a = state.get(edge.source);
+          const b = state.get(edge.target);
+          if (!a || !b) continue;
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const distance = Math.sqrt(dx * dx + dy * dy) || 0.01;
+          const length = distance - ideal(edge.kind);
+          const fx = (dx / distance) * length * 0.022;
+          const fy = (dy / distance) * length * 0.022;
+          move.get(edge.source).x += fx; move.get(edge.source).y += fy;
+          move.get(edge.target).x -= fx; move.get(edge.target).y -= fy;
+        }
+        const step = 12 * (1 - iteration / 210);
+        for (const node of connected) {
+          const current = state.get(node.id);
+          const delta = move.get(node.id);
+          delta.x += (cx - current.x) * 0.003;
+          delta.y += (cy - current.y) * 0.004;
+          current.x = Math.max(GRAPH_MARGIN, Math.min(GRAPH_WIDTH - GRAPH_MARGIN, current.x + Math.max(-step, Math.min(step, delta.x))));
+          current.y = Math.max(GRAPH_MARGIN, Math.min(mainBottom, current.y + Math.max(-step, Math.min(step, delta.y))));
+        }
+      }
+      for (const node of connected) positions[node.id] = state.get(node.id);
+      const columns = Math.max(1, Math.min(9, Math.ceil(Math.sqrt(isolated.length * 1.8))));
+      const sortedIsolated = [...isolated].sort((a, b) => String(a.id).localeCompare(String(b.id)));
+      sortedIsolated.forEach((node, index) => {
+        const row = Math.floor(index / columns);
+        const col = index % columns;
+        positions[node.id] = {
+          x: GRAPH_MARGIN + 44 + col * ((GRAPH_WIDTH - GRAPH_MARGIN * 2 - 50) / Math.max(1, columns - 1 || 1)),
+          y: mainBottom + 30 + row * 34,
+        };
+      });
+      return positions;
+    }
+
+    function fitPositionsFor(positionMap, nodes) {
+      const ids = (Array.isArray(nodes) ? nodes : [])
+        .map((node) => node && node.id)
+        .filter((id) => id && positionMap[id]);
+      if (ids.length === 0) return { x: 0, y: 0, k: 1 };
+      let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
+      for (const id of ids) {
+        const point = positionMap[id];
+        minX = Math.min(minX, point.x); minY = Math.min(minY, point.y);
+        maxX = Math.max(maxX, point.x); maxY = Math.max(maxY, point.y);
+      }
+      const margin = 76;
+      const width = Math.max(1, maxX - minX + margin * 2);
+      const height = Math.max(1, maxY - minY + margin * 2);
+      const k = Math.max(0.3, Math.min(1.8, Math.min(GRAPH_WIDTH / width, GRAPH_HEIGHT / height)));
+      return {
+        k,
+        x: (GRAPH_WIDTH - width * k) / 2 - (minX - margin) * k,
+        y: (GRAPH_HEIGHT - height * k) / 2 - (minY - margin) * k,
+      };
+    }
+
     function GraphTab(props) {
       const { root, tr, onOpenNode } = props;
       const [graph, setGraph] = useState(null);
       const [loading, setLoading] = useState(true);
       const [error, setError] = useState(null);
+      const [positions, setPositions] = useState({});
+      const [view, setView] = useState({ x: 0, y: 0, k: 1 });
+      const [hoverId, setHoverId] = useState(null);
+      const [selectedTag, setSelectedTag] = useState(null);
+      const [query, setQuery] = useState('');
+      const [showInvalid, setShowInvalid] = useState(false);
+      const svgRef = useRef(null);
+      const dragRef = useRef(null);
+      const positionsRef = useRef({});
+      const showInvalidRef = useRef(false);
+      const graphLoadedRef = useRef(false);
+      const storageKey = 'dsh-memory:graph:v2:' + String(root.key || '');
+
+      const storePositions = useCallback((next) => {
+        try {
+          window.localStorage.setItem(storageKey, JSON.stringify({ version: 2, positions: next }));
+        } catch {
+          // Layout persistence is optional when storage is disabled.
+        }
+      }, [storageKey]);
 
       const load = useCallback(async () => {
         setLoading(true);
         setError(null);
+        graphLoadedRef.current = false;
         try {
           const payload = await getJson(withRoot(API.graph, root.key));
-          setGraph(payload.graph && typeof payload.graph === 'object'
+          const nextGraph = payload.graph && typeof payload.graph === 'object'
             ? payload.graph
-            : { nodes: [], edges: [], isolated: [] });
+            : { nodes: [], edges: [], isolated: [] };
+          setGraph(nextGraph);
+          const computed = computeGraphPositions(nextGraph);
+          let saved = {};
+          try {
+            const raw = window.localStorage.getItem(storageKey);
+            const parsed = raw ? JSON.parse(raw) : null;
+            saved = parsed && parsed.positions && typeof parsed.positions === 'object' ? parsed.positions : {};
+          } catch {
+            saved = {};
+          }
+          const graphNodes = Array.isArray(nextGraph.nodes) ? nextGraph.nodes : [];
+          const graphEdges = Array.isArray(nextGraph.edges) ? nextGraph.edges : [];
+          const savedPositions = {};
+          for (const [id, candidate] of Object.entries(saved)) {
+            if (candidate && Number.isFinite(candidate.x) && Number.isFinite(candidate.y)) {
+              savedPositions[id] = { x: candidate.x, y: candidate.y };
+            }
+          }
+          const nextPositions = {};
+          const newNodes = [];
+          for (const node of graphNodes) {
+            const candidate = savedPositions[node.id];
+            if (candidate !== undefined) {
+              nextPositions[node.id] = candidate;
+            } else {
+              nextPositions[node.id] = computed[node.id];
+              newNodes.push(node);
+            }
+          }
+          for (const node of newNodes) {
+            let sumX = 0;
+            let sumY = 0;
+            let count = 0;
+            for (const edge of graphEdges) {
+              const otherId = edge.source === node.id ? edge.target : (edge.target === node.id ? edge.source : null);
+              if (otherId === null) continue;
+              const anchor = savedPositions[otherId];
+              if (anchor === undefined) continue;
+              sumX += anchor.x;
+              sumY += anchor.y;
+              count += 1;
+            }
+            if (count === 0) continue;
+            const angle = (graphHash(node.id) % 360) * Math.PI / 180;
+            const distance = 42 + (graphHash(node.id + ':r') % 26);
+            nextPositions[node.id] = {
+              x: Math.max(GRAPH_MARGIN, Math.min(GRAPH_WIDTH - GRAPH_MARGIN, sumX / count + Math.cos(angle) * distance)),
+              y: Math.max(GRAPH_MARGIN, Math.min(GRAPH_HEIGHT - GRAPH_MARGIN, sumY / count + Math.sin(angle) * distance)),
+            };
+          }
+          positionsRef.current = nextPositions;
+          setPositions(nextPositions);
+          graphLoadedRef.current = true;
+          setView(fitPositionsFor(nextPositions, visibleGraphNodes(nextGraph, showInvalidRef.current)));
+          storePositions(nextPositions);
         } catch (cause) {
           setError(errorMessage(cause));
         } finally {
           setLoading(false);
         }
-      }, [root.key]);
+      }, [root.key, storageKey, storePositions]);
 
-      useEffect(() => {
-        void load();
-      }, [load]);
+      useEffect(() => { void load(); }, [load]);
+      useEffect(() => { positionsRef.current = positions; }, [positions]);
 
-      const layout = useMemo(() => {
-        const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
-        const edges = Array.isArray(graph?.edges) ? graph.edges : [];
-        const width = 720;
-        const height = 480;
-        const cx = width / 2;
-        const cy = height / 2;
-        const rx = 280;
-        const ry = 180;
-        const ordered = [...nodes].sort((a, b) => String(a.id).localeCompare(String(b.id)));
-        const count = ordered.length;
-        const positions = new Map();
-        ordered.forEach((node, index) => {
-          const angle = count === 1 ? -Math.PI / 2 : (-Math.PI / 2 + (2 * Math.PI * index) / count);
-          positions.set(node.id, {
-            x: count === 1 ? cx : cx + rx * Math.cos(angle),
-            y: count === 1 ? cy : cy + ry * Math.sin(angle),
-          });
+      const nodes = useMemo(() => (Array.isArray(graph?.nodes) ? graph.nodes : []), [graph]);
+      const edges = useMemo(() => (Array.isArray(graph?.edges) ? graph.edges : []), [graph]);
+      const nodeById = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
+      const visibleNodes = useMemo(() => visibleGraphNodes(graph, showInvalid), [graph, showInvalid]);
+      const visibleIds = useMemo(() => new Set(visibleNodes.map((node) => node.id)), [visibleNodes]);
+      const visibleEdges = useMemo(
+        () => edges.filter((edge) => visibleIds.has(edge.source) && visibleIds.has(edge.target)),
+        [edges, visibleIds]);
+      const degree = useMemo(() => {
+        const out = new Map();
+        for (const edge of visibleEdges) {
+          out.set(edge.source, (out.get(edge.source) || 0) + 1);
+          out.set(edge.target, (out.get(edge.target) || 0) + 1);
+        }
+        return out;
+      }, [visibleEdges]);
+
+      const focusSet = useMemo(() => {
+        if (hoverId && visibleIds.has(hoverId)) return graphNeighbors({ edges: visibleEdges }, hoverId);
+        if (selectedTag && visibleIds.has(selectedTag)) return graphNeighbors({ edges: visibleEdges }, selectedTag);
+        const term = query.trim().toLowerCase();
+        if (term) {
+          const matched = new Set();
+          for (const node of visibleNodes) {
+            if (node.kind === 'tag') {
+              if (String(node.label || '').toLowerCase().includes(term)) matched.add(node.id);
+            } else {
+              const haystack = [node.name, node.title, node.description, node.file, ...(Array.isArray(node.tags) ? node.tags : [])]
+                .filter(Boolean).join(' ').toLowerCase();
+              if (haystack.includes(term)) matched.add(node.id);
+            }
+          }
+          const focused = new Set();
+          for (const id of matched) {
+            for (const neighbor of graphNeighbors({ edges: visibleEdges }, id)) focused.add(neighbor);
+          }
+          return focused;
+        }
+        return null;
+      }, [hoverId, selectedTag, query, visibleIds, visibleNodes, visibleEdges]);
+
+      const labels = useMemo(() => {
+        const out = {};
+        if (!visibleNodes.length) return out;
+        const term = query.trim().toLowerCase();
+        if (term && focusSet && focusSet.size === 0) return out;
+        const priority = (node) => (node.id === hoverId || node.id === selectedTag ? 2 : ((degree.get(node.id) || 0) > 3 ? 1 : 0));
+        const candidates = visibleNodes
+          .filter((node) => !focusSet || focusSet.has(node.id))
+          .slice()
+          .sort((a, b) => priority(b) - priority(a)
+            || (degree.get(b.id) || 0) - (degree.get(a.id) || 0)
+            || String(a.id).localeCompare(String(b.id)));
+        const rects = [];
+        for (const node of candidates) {
+          const point = positions[node.id];
+          if (!point) continue;
+          const radius = graphRadius(node, degree.get(node.id) || 0);
+          const label = clipGraphLabel(graphLabel(node));
+          const width = Math.min(190, graphTextWidth(label) + 6);
+          const x = node.kind === 'tag' ? point.x + radius + 5 : point.x - width / 2;
+          const y = node.kind === 'tag' ? point.y - 8 : point.y + radius + 3;
+          const rect = { x, y, width, height: 14 };
+          const overlaps = rects.some((other) =>
+            rect.x < other.x + other.width + 3 && rect.x + rect.width + 3 > other.x
+            && rect.y < other.y + other.height + 2 && rect.y + rect.height + 2 > other.y);
+          if (overlaps) continue;
+          rects.push(rect);
+          out[node.id] = { x, y: y + 11, anchor: node.kind === 'tag' ? 'start' : 'middle', text: label };
+        }
+        return out;
+      }, [visibleNodes, focusSet, hoverId, selectedTag, degree, positions, query]);
+
+      const pointOf = (event) => {
+        const svg = svgRef.current;
+        if (!svg) return { x: 0, y: 0 };
+        const rect = svg.getBoundingClientRect();
+        return {
+          x: ((event.clientX - rect.left) / Math.max(1, rect.width)) * GRAPH_WIDTH,
+          y: ((event.clientY - rect.top) / Math.max(1, rect.height)) * GRAPH_HEIGHT,
+        };
+      };
+
+      const zoomAt = (point, factor) => {
+        setView((current) => {
+          const k = Math.max(0.3, Math.min(3.2, current.k * factor));
+          const worldX = (point.x - current.x) / current.k;
+          const worldY = (point.y - current.y) / current.k;
+          return { k, x: point.x - worldX * k, y: point.y - worldY * k };
         });
-        return { nodes: ordered, edges, positions, width, height };
+      };
+
+      const fitGraph = useCallback(() => {
+        setView(fitPositionsFor(positions, visibleNodes));
+      }, [visibleNodes, positions]);
+      useEffect(() => {
+        if (graph !== null && graphLoadedRef.current) fitGraph();
+      }, [showInvalid]);
+      useEffect(() => {
+        const svg = svgRef.current;
+        if (!svg || graph === null) return undefined;
+        const onWheelNative = (event) => {
+          event.preventDefault();
+          const rect = svg.getBoundingClientRect();
+          const point = {
+            x: ((event.clientX - rect.left) / Math.max(1, rect.width)) * GRAPH_WIDTH,
+            y: ((event.clientY - rect.top) / Math.max(1, rect.height)) * GRAPH_HEIGHT,
+          };
+          setView((current) => {
+            const k = Math.max(0.3, Math.min(3.2, current.k * Math.exp(-event.deltaY * 0.0015)));
+            const worldX = (point.x - current.x) / current.k;
+            const worldY = (point.y - current.y) / current.k;
+            return { k, x: point.x - worldX * k, y: point.y - worldY * k };
+          });
+        };
+        svg.addEventListener('wheel', onWheelNative, { passive: false });
+        return () => svg.removeEventListener('wheel', onWheelNative);
       }, [graph]);
+
+
+      const activateNode = (node) => {
+        if (!node) return;
+        if (node.kind === 'tag') {
+          setSelectedTag((current) => current === node.id ? null : node.id);
+        } else if (typeof onOpenNode === 'function') {
+          onOpenNode(node);
+        }
+      };
+
+      const onPointerDown = (event) => {
+        if (event.button !== undefined && event.button !== 0) return;
+        const point = pointOf(event);
+        const svg = svgRef.current;
+        if (svg && typeof svg.setPointerCapture === 'function') {
+          try { svg.setPointerCapture(event.pointerId); } catch { /* pointer capture can fail on synthetic events */ }
+        }
+        dragRef.current = {
+          kind: 'pan', start: point, originView: view, moved: false, pointerId: event.pointerId,
+        };
+      };
+
+      const onNodePointerDown = (event, node) => {
+        if (event.button !== undefined && event.button !== 0) return;
+        event.stopPropagation();
+        const point = pointOf(event);
+        const svg = svgRef.current;
+        if (svg && typeof svg.setPointerCapture === 'function') {
+          try { svg.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+        }
+        const origin = positions[node.id] || { x: GRAPH_WIDTH / 2, y: GRAPH_HEIGHT / 2 };
+        dragRef.current = {
+          kind: 'node', id: node.id, node, start: point, origin, viewK: view.k, moved: false, pointerId: event.pointerId,
+        };
+      };
+
+      const onPointerMove = (event) => {
+        const drag = dragRef.current;
+        if (!drag) return;
+        const point = pointOf(event);
+        const dx = point.x - drag.start.x;
+        const dy = point.y - drag.start.y;
+        if (!drag.moved && Math.sqrt(dx * dx + dy * dy) > 3) drag.moved = true;
+        if (drag.kind === 'pan') {
+          if (!drag.moved) return;
+          setView({ k: drag.originView.k, x: drag.originView.x + dx, y: drag.originView.y + dy });
+        } else if (drag.kind === 'node') {
+          if (!drag.moved) return;
+          const next = {
+            ...positionsRef.current,
+            [drag.id]: {
+              x: Math.max(GRAPH_MARGIN, Math.min(GRAPH_WIDTH - GRAPH_MARGIN, drag.origin.x + dx / drag.viewK)),
+              y: Math.max(GRAPH_MARGIN, Math.min(GRAPH_HEIGHT - GRAPH_MARGIN, drag.origin.y + dy / drag.viewK)),
+            },
+          };
+          positionsRef.current = next;
+          setPositions(next);
+        }
+      };
+
+      const endPointer = (event) => {
+        const drag = dragRef.current;
+        if (!drag) return;
+        dragRef.current = null;
+        const svg = svgRef.current;
+        if (svg && typeof svg.releasePointerCapture === 'function') {
+          try { svg.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+        }
+        if (drag.kind === 'node') {
+          if (drag.moved) storePositions(positionsRef.current);
+          else activateNode(drag.node);
+        } else if (!drag.moved) {
+          setSelectedTag(null);
+        } else {
+          storePositions(positionsRef.current);
+        }
+      };
+
+      const resetLayout = () => {
+        try { window.localStorage.removeItem(storageKey); } catch { /* ignore */ }
+        if (graph === null) return;
+        const next = computeGraphPositions(graph);
+        positionsRef.current = next;
+        setPositions(next);
+        setView(fitPositionsFor(next, visibleNodes));
+        storePositions(next);
+      };
 
       if (error !== null) {
         return h('div', { style: cardStyle },
@@ -1468,103 +2027,123 @@ window.__ModuleLoader__.load({
         return h('div', { style: cardStyle }, h('div', { style: labelStyle }, tr('graph.loading')));
       }
 
-      const { nodes, edges, positions, width, height } = layout;
-      const nodeRadius = 18;
-      const nodeById = new Map(nodes.map((node) => [node.id, node]));
       const edgeEls = [];
-
-      edges.forEach((edge, index) => {
-        const from = positions.get(edge.source);
-        const to = positions.get(edge.target);
-        if (!from || !to) return;
-        const dx = to.x - from.x;
-        const dy = to.y - from.y;
-        const len = Math.sqrt(dx * dx + dy * dy) || 1;
-        const ux = dx / len;
-        const uy = dy / len;
+      for (const edge of visibleEdges) {
+        const from = positions[edge.source];
+        const to = positions[edge.target];
         const sourceNode = nodeById.get(edge.source);
         const targetNode = nodeById.get(edge.target);
-        const dashed = (sourceNode && sourceNode.status !== 'active') || (targetNode && targetNode.status !== 'active');
-        let stroke = 'var(--dsw-alias-border-l3)';
-        let widthPx = 1.2;
-        if (edge.kind === 'link') {
-          stroke = 'var(--dsw-alias-state-business-primary)';
-          widthPx = 1.5;
-        } else if (edge.kind === 'supersedes') {
-          stroke = 'var(--dsw-alias-state-warn-primary)';
-          widthPx = 1.5;
-        }
+        if (!from || !to || !sourceNode || !targetNode) continue;
+        const dx = to.x - from.x;
+        const dy = to.y - from.y;
+        const length = Math.sqrt(dx * dx + dy * dy) || 1;
+        const ux = dx / length;
+        const uy = dy / length;
+        const sourceRadius = graphRadius(sourceNode, degree.get(edge.source) || 0);
+        const targetRadius = graphRadius(targetNode, degree.get(edge.target) || 0);
         const directed = edge.kind === 'link' || edge.kind === 'supersedes';
-        const sx = from.x + ux * (nodeRadius + 2);
-        const sy = from.y + uy * (nodeRadius + 2);
-        const tx = to.x - ux * (nodeRadius + (directed ? 3 : 2));
-        const ty = to.y - uy * (nodeRadius + (directed ? 3 : 2));
+        const sx = from.x + ux * (sourceRadius + 2);
+        const sy = from.y + uy * (sourceRadius + 2);
+        const tipX = to.x - ux * (targetRadius + (directed ? 2 : 1));
+        const tipY = to.y - uy * (targetRadius + (directed ? 2 : 1));
+        const tx = tipX - (directed ? ux * 7 : 0);
+        const ty = tipY - (directed ? uy * 7 : 0);
+        const invalid = sourceNode.kind === 'memory' && sourceNode.status !== 'active'
+          || targetNode.kind === 'memory' && targetNode.status !== 'active';
+        let stroke = 'var(--dsw-alias-border-l3)';
+        let width = 1.1;
+        if (edge.kind === 'link') { stroke = 'var(--dsw-alias-state-business-primary)'; width = 1.4; }
+        else if (edge.kind === 'supersedes') { stroke = 'var(--dsw-alias-state-warn-primary)'; width = 1.4; }
+        const lit = !focusSet || (focusSet.has(edge.source) && focusSet.has(edge.target));
         edgeEls.push(h('line', {
-          key: 'edge-' + index,
-          x1: sx,
-          y1: sy,
-          x2: tx,
-          y2: ty,
-          style: { stroke, strokeWidth: widthPx, strokeDasharray: dashed ? '4 4' : undefined },
+          key: 'edge-' + edge.source + '-' + edge.target + '-' + edge.kind,
+          x1: sx, y1: sy, x2: tx, y2: ty,
+          style: {
+            stroke, strokeWidth: width, opacity: lit ? (invalid ? 0.55 : 0.75) : 0.08,
+            strokeDasharray: !directed ? '2 3' : (invalid ? '5 4' : undefined),
+          },
         }));
         if (directed) {
           const perpX = -uy;
           const perpY = ux;
-          const tipX = to.x - ux * (nodeRadius + 1);
-          const tipY = to.y - uy * (nodeRadius + 1);
-          const baseX = tipX - ux * 9;
-          const baseY = tipY - uy * 9;
+          const baseX = tipX - ux * 8;
+          const baseY = tipY - uy * 8;
           edgeEls.push(h('polygon', {
-            key: 'arrow-' + index,
+            key: 'arrow-' + edge.source + '-' + edge.target + '-' + edge.kind,
             points: [
               tipX + ',' + tipY,
-              (baseX + perpX * 4) + ',' + (baseY + perpY * 4),
-              (baseX - perpX * 4) + ',' + (baseY - perpY * 4),
+              (baseX + perpX * 3.5) + ',' + (baseY + perpY * 3.5),
+              (baseX - perpX * 3.5) + ',' + (baseY - perpY * 3.5),
             ].join(' '),
-            style: { fill: stroke, opacity: dashed ? 0.6 : 1 },
+            style: { fill: stroke, opacity: lit ? (invalid ? 0.55 : 0.95) : 0.08 },
           }));
         }
-      });
+      }
 
-      const nodeEls = nodes.map((node) => {
-        const pos = positions.get(node.id);
-        if (!pos) return null;
+      const nodeEls = visibleNodes.map((node) => {
+        const point = positions[node.id];
+        if (!point) return null;
+        const radius = graphRadius(node, degree.get(node.id) || 0);
+        const label = graphLabel(node);
+        const isTag = node.kind === 'tag';
         const active = node.status === 'active';
-        const name = String(node.title || node.name || node.file);
-        const open = () => { if (typeof onOpenNode === 'function') onOpenNode(node); };
-        return h('g', {
+        const lit = !focusSet || focusSet.has(node.id);
+        const open = () => activateNode(node);
+        const common = {
           key: node.id,
-          onClick: open,
+          role: 'button',
+          tabIndex: 0,
+          'aria-label': isTag ? tr('graph.tagAria', { tag: label }) : tr('graph.nodeAria', { title: label }),
+          onPointerDown: (event) => onNodePointerDown(event, node),
           onKeyDown: (event) => {
             if (event.key === 'Enter' || event.key === ' ') {
               event.preventDefault();
               open();
             }
           },
-          role: 'button',
-          tabIndex: 0,
-          'aria-label': tr('graph.nodeAria', { title: name }),
-          style: { cursor: 'pointer' },
-        },
-          h('title', null, name + ' · ' + String(node.file) + ' · ' + enumLabel(tr, 'status.', node.status)),
-          h('circle', {
-            cx: pos.x,
-            cy: pos.y,
-            r: nodeRadius,
-            style: {
-              fill: active ? 'var(--dsw-alias-bg-layer-1)' : 'var(--dsw-alias-bg-layer-3)',
-              stroke: active ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-label-tertiary)',
-              strokeWidth: active ? 2 : 1.5,
-              strokeDasharray: active ? undefined : '4 3',
-            },
-          }),
-          h('text', {
-            x: pos.x,
-            y: pos.y + nodeRadius + 12,
-            textAnchor: 'middle',
-            style: { fill: 'var(--dsw-alias-label-secondary)', fontSize: 10 },
-          }, truncate(name, 18)));
+          onPointerEnter: () => setHoverId(node.id),
+          onPointerLeave: () => setHoverId((current) => current === node.id ? null : current),
+          onFocus: () => setHoverId(node.id),
+          onBlur: () => setHoverId((current) => current === node.id ? null : current),
+          style: { cursor: 'pointer', opacity: lit ? 1 : 0.16, outline: 'none' },
+        };
+        return h('g', common,
+          h('title', null, isTag ? '#' + node.label + ' · ' + (node.count || 0) : label + ' · ' + String(node.file || '')),
+          h(isTag ? 'rect' : 'circle', isTag
+            ? {
+                x: point.x - radius, y: point.y - radius, width: radius * 2, height: radius * 2, rx: 4,
+                style: {
+                  fill: 'var(--dsw-alias-bg-layer-3)', stroke: 'var(--dsw-alias-state-business-primary)',
+                  strokeWidth: 1.5,
+                },
+              }
+            : {
+                cx: point.x, cy: point.y, r: radius,
+                style: {
+                  fill: active ? 'var(--dsw-alias-bg-layer-1)' : 'var(--dsw-alias-bg-layer-3)',
+                  stroke: active ? memoryNodeStroke(node) : 'var(--dsw-alias-label-tertiary)',
+                  strokeWidth: active ? 2 : 1.5,
+                  strokeDasharray: active ? undefined : '4 3',
+                },
+              }),
+          h('circle', { cx: point.x, cy: point.y, r: radius + 7, fill: 'transparent', stroke: 'none' }));
       });
+
+      const labelEls = Object.keys(labels).map((id) => h('text', {
+        key: 'label-' + id,
+        x: labels[id].x,
+        y: labels[id].y,
+        textAnchor: labels[id].anchor,
+        style: {
+          fill: 'var(--dsw-alias-label-secondary)',
+          fontSize: 11,
+          pointerEvents: 'none',
+          paintOrder: 'stroke',
+          stroke: 'var(--dsw-alias-bg-base)',
+          strokeWidth: 3,
+          strokeLinejoin: 'round',
+        },
+      }, labels[id].text));
 
       const legendRow = (lineStyle, label) => h('span', {
         style: { display: 'inline-flex', alignItems: 'center', gap: 6, marginRight: 14 },
@@ -1572,43 +2151,376 @@ window.__ModuleLoader__.load({
         h('span', { style: { display: 'inline-block', width: 24, height: 0, ...lineStyle } }),
         h('span', { style: labelStyle }, label));
 
-      const legend = h('div', { style: { ...rowStyle, marginTop: 10 } },
+      const legend = h('div', { style: { ...rowStyle, marginTop: 8 } },
         h('span', { style: { ...labelStyle, marginRight: 6 } }, tr('graph.legend')),
-        legendRow({ borderTop: '2px solid var(--dsw-alias-border-l3)' }, tr('graph.legend.tag')),
+        legendRow({ borderTop: '1px dotted var(--dsw-alias-border-l3)' }, tr('graph.legend.tag')),
         legendRow({ borderTop: '2px solid var(--dsw-alias-state-business-primary)' }, tr('graph.legend.link')),
         legendRow({ borderTop: '2px solid var(--dsw-alias-state-warn-primary)' }, tr('graph.legend.supersedes')),
-        legendRow({ borderTop: '2px solid var(--dsw-alias-state-business-primary)' }, tr('graph.legend.active')),
         legendRow({ borderTop: '2px dashed var(--dsw-alias-label-tertiary)' }, tr('graph.legend.invalid')));
+
+      const tagCount = visibleNodes.filter((node) => node.kind === 'tag').length;
+      const isolatedCount = visibleNodes.filter(
+        (node) => node.kind === 'memory' && (degree.get(node.id) || 0) === 0,
+      ).length;
+      const term = query.trim();
+      const noMatch = term.length > 0 && focusSet && focusSet.size === 0;
+      const zoomButton = (text, label, callback) => h('button', {
+        type: 'button', style: buttonStyle, onClick: callback, 'aria-label': label, title: label,
+      }, text);
 
       return h('div', { style: cardStyle },
         h('div', { style: titleStyle }, tr('tab.graph')),
         h('div', { style: { ...labelStyle, marginBottom: 8 } }, root.key === 'user' ? tr('graph.note.user') : tr('graph.note.project')),
         graph !== null
-          ? (nodes.length === 0
+          ? (visibleNodes.length === 0
               ? h('div', { style: labelStyle }, tr('graph.empty'))
               : h('div', null,
+                  h('div', { style: { ...rowStyle, marginBottom: 8, gap: 8, flexWrap: 'wrap' } },
+                    h('input', {
+                      type: 'search', value: query, placeholder: tr('graph.search'), 'aria-label': tr('graph.search'),
+                      onChange: (event) => setQuery(event.target.value),
+                      style: { ...inputStyle, flex: '1 1 210px', minWidth: 160 },
+                    }),
+                    h('label', { style: { ...labelStyle, display: 'inline-flex', alignItems: 'center', gap: 4 } },
+                      h('input', {
+                        type: 'checkbox',
+                        checked: showInvalid,
+                        onChange: (event) => {
+                          const next = event.target.checked;
+                          showInvalidRef.current = next;
+                          setShowInvalid(next);
+                        },
+                      }),
+                      tr('graph.showInvalid')),
+                    h('div', { style: { ...rowStyle, gap: 4, marginLeft: 'auto' } },
+                      zoomButton('−', tr('graph.zoomOut'), () => zoomAt({ x: GRAPH_WIDTH / 2, y: GRAPH_HEIGHT / 2 }, 1 / 1.25)),
+                      zoomButton('+', tr('graph.zoomIn'), () => zoomAt({ x: GRAPH_WIDTH / 2, y: GRAPH_HEIGHT / 2 }, 1.25)),
+                      h('button', { type: 'button', style: buttonStyle, onClick: fitGraph, 'aria-label': tr('graph.fit') }, tr('graph.fit')),
+                      h('button', { type: 'button', style: buttonStyle, onClick: resetLayout }, tr('graph.reset')))),
+                  noMatch ? h('div', { style: { ...warnTextStyle, marginBottom: 6 } }, tr('graph.searchEmpty')) : null,
                   h('svg', {
-                    viewBox: '0 0 ' + width + ' ' + height,
+                    ref: svgRef,
+                    viewBox: '0 0 ' + GRAPH_WIDTH + ' ' + GRAPH_HEIGHT,
                     role: 'img',
                     'aria-label': tr('tab.graph'),
+                    onPointerDown,
+                    onPointerMove,
+                    onPointerUp: endPointer,
+                    onPointerCancel: endPointer,
                     style: {
-                      display: 'block',
-                      width: '100%',
-                      height: 'auto',
-                      maxWidth: width,
-                      background: 'var(--dsw-alias-bg-base)',
-                      borderRadius: 6,
-                      border: '1px solid var(--dsw-alias-border-l1)',
+                      display: 'block', width: '100%', height: 'auto', maxWidth: GRAPH_WIDTH,
+                      background: 'var(--dsw-alias-bg-base)', borderRadius: 6,
+                      border: '1px solid var(--dsw-alias-border-l1)', touchAction: 'none', userSelect: 'none',
                     },
                   },
-                    h('g', null, edgeEls),
-                    h('g', null, nodeEls)),
+                    h('g', { transform: 'translate(' + view.x + ' ' + view.y + ') scale(' + view.k + ')' },
+                      h('g', null, edgeEls),
+                      h('g', null, nodeEls),
+                      h('g', null, labelEls))),
                   h('div', { style: { ...labelStyle, marginTop: 8 } }, tr('graph.hint')),
-                  Array.isArray(graph.isolated) && graph.isolated.length > 0
-                    ? h('div', { style: { ...warnTextStyle, marginTop: 6 } }, tr('graph.isolated', { count: graph.isolated.length }))
+                  h('div', { style: { ...labelStyle, marginTop: 6 } }, tr('graph.tags', { count: tagCount })),
+                  isolatedCount > 0
+                    ? h('div', { style: { ...warnTextStyle, marginTop: 4 } }, tr('graph.isolated', { count: isolatedCount }))
                     : null,
                   legend))
           : null);
+    }
+
+    /** Label one concrete provider/model/effort route for the settings page. */
+    function routeLabel(route, tr) {
+      if (!route || typeof route !== 'object') return '';
+      const provider = typeof route.provider === 'string' ? route.provider.trim() : '';
+      const model = typeof route.model === 'string' ? route.model.trim() : '';
+      if (provider.length === 0 || model.length === 0) return '';
+      const effort = typeof route.reasoningEffort === 'string' && route.reasoningEffort.trim().length > 0
+        ? route.reasoningEffort.trim()
+        : tr('maint.model.noEffort');
+      return provider + '/' + model + ' · ' + effort;
+    }
+
+    function MaintenanceModelCard(props) {
+      const tr = props.tr;
+      const [data, setData] = useState(null);
+      const [loading, setLoading] = useState(true);
+      const [loadError, setLoadError] = useState(null);
+      const [mode, setMode] = useState('inherit');
+      const [provider, setProvider] = useState('');
+      const [model, setModel] = useState('');
+      const [effort, setEffort] = useState('');
+      const [providers, setProviders] = useState([]);
+      const [models, setModels] = useState([]);
+      const [modelInfo, setModelInfo] = useState(null);
+      const [saving, setSaving] = useState(false);
+      const [saveError, setSaveError] = useState(null);
+      const [saved, setSaved] = useState(false);
+
+      useEffect(() => {
+        let active = true;
+        setLoading(true);
+        setLoadError(null);
+        Promise.allSettled([getJson(API.maintenanceModel), getJson(API.models)])
+          .then(([modelResult, providerResult]) => {
+            if (!active) return;
+            const errors = [];
+            if (modelResult.status === 'fulfilled') {
+              const modelPayload = modelResult.value !== null && typeof modelResult.value === 'object'
+                ? modelResult.value
+                : null;
+              setData(modelPayload);
+              const preference = modelPayload !== null ? modelPayload.preference : null;
+              if (preference && preference.mode === 'route') {
+                setMode('route');
+                setProvider(typeof preference.provider === 'string' ? preference.provider : '');
+                setModel(typeof preference.model === 'string' ? preference.model : '');
+                setEffort(typeof preference.reasoningEffort === 'string' ? preference.reasoningEffort : '');
+              } else if (preference && preference.mode === 'default') {
+                setMode('default');
+                setProvider('');
+                setModel('');
+                setEffort('');
+              } else {
+                setMode('inherit');
+                setProvider('');
+                setModel('');
+                setEffort('');
+              }
+            } else {
+              errors.push(errorMessage(modelResult.reason));
+            }
+            if (providerResult.status === 'fulfilled') {
+              const list = Array.isArray(providerResult.value?.providers) ? providerResult.value.providers : [];
+              setProviders(list.filter((item) => item && typeof item === 'object' && typeof item.id === 'string'));
+            } else {
+              errors.push(errorMessage(providerResult.reason));
+            }
+            if (errors.length > 0) setLoadError(errors.join('; '));
+          })
+          .catch((cause) => {
+            if (active) setLoadError(errorMessage(cause));
+          })
+          .finally(() => {
+            if (active) setLoading(false);
+          });
+        return () => { active = false; };
+      }, []);
+
+      useEffect(() => {
+        if (mode !== 'route' || provider.length === 0) {
+          setModels([]);
+          return undefined;
+        }
+        let active = true;
+        setLoadError(null);
+        getJson(API.models + '?provider=' + encodeURIComponent(provider))
+          .then((payload) => {
+            if (!active) return;
+            const list = Array.isArray(payload?.models) ? payload.models : [];
+            setModels(list.filter((item) => item && typeof item === 'object' && typeof item.id === 'string'));
+          })
+          .catch((cause) => {
+            if (active) setLoadError(errorMessage(cause));
+          });
+        return () => { active = false; };
+      }, [mode, provider]);
+
+      useEffect(() => {
+        if (mode !== 'route' || provider.length === 0 || model.length === 0) {
+          setModelInfo(null);
+          return undefined;
+        }
+        let active = true;
+        getJson(API.models + '?provider=' + encodeURIComponent(provider) + '&model=' + encodeURIComponent(model))
+          .then((payload) => {
+            if (active) setModelInfo(payload?.model && typeof payload.model === 'object' ? payload.model : null);
+          })
+          .catch((cause) => {
+            if (!active) return;
+            setModelInfo(null);
+            setLoadError(errorMessage(cause));
+          });
+        return () => { active = false; };
+      }, [mode, provider, model]);
+
+      const changeMode = (value) => {
+        setMode(value);
+        setSaved(false);
+        setSaveError(null);
+      };
+
+      const changeProvider = (value) => {
+        setProvider(value);
+        setModel('');
+        setEffort('');
+        setModels([]);
+        setModelInfo(null);
+        setSaved(false);
+        setSaveError(null);
+      };
+
+      const changeModel = (value) => {
+        setModel(value);
+        setEffort('');
+        setModelInfo(null);
+        setSaved(false);
+        setSaveError(null);
+      };
+
+      const canSave = !loading && !saving && (mode !== 'route' || (provider.length > 0 && model.length > 0));
+
+      const save = async () => {
+        if (!canSave) return;
+        setSaving(true);
+        setSaveError(null);
+        setSaved(false);
+        try {
+          let body;
+          if (mode === 'inherit') {
+            body = { clear: true };
+          } else if (mode === 'default') {
+            body = { mode: 'default' };
+          } else {
+            body = {
+              mode: 'route',
+              provider,
+              model,
+              ...(effort.length > 0 ? { reasoningEffort: effort } : {}),
+            };
+          }
+          const payload = await postJson(API.maintenanceModel, body);
+          setData(payload !== null && typeof payload === 'object' ? payload : null);
+          setSaved(true);
+        } catch (cause) {
+          setSaveError(errorMessage(cause));
+        } finally {
+          setSaving(false);
+        }
+      };
+
+      const effective = data && data.effective && typeof data.effective === 'object' ? data.effective : null;
+      const deployment = data && data.deployment && typeof data.deployment === 'object' ? data.deployment : null;
+      const effectiveText = effective !== null ? routeLabel(effective, tr) : '';
+      const deploymentText = deployment !== null ? routeLabel(deployment, tr) : '';
+      const sourceKey = effective !== null && typeof effective.source === 'string'
+        ? 'maint.model.source.' + effective.source
+        : '';
+      const sourceLabel = sourceKey.length > 0 ? tr(sourceKey) : '';
+      const effectiveSource = sourceLabel !== sourceKey ? sourceLabel : '';
+
+      const modeSelect = h('select', {
+        value: mode,
+        'aria-label': tr('maint.model.mode'),
+        disabled: loading || saving,
+        onChange: (event) => changeMode(event.target.value),
+        style: { ...inputStyle, width: 'auto', minWidth: 200 },
+      },
+        h('option', { value: 'inherit' }, tr('maint.model.inherit')),
+        h('option', { value: 'default' }, tr('maint.model.default')),
+        h('option', { value: 'route' }, tr('maint.model.route')));
+
+      const providerSelect = h('select', {
+        value: provider,
+        'aria-label': tr('maint.model.provider'),
+        disabled: loading || saving,
+        onChange: (event) => changeProvider(event.target.value),
+        style: { ...inputStyle, width: 'auto', minWidth: 190 },
+      },
+        h('option', { value: '' }, tr('maint.model.chooseProvider')),
+        providers.map((item) => h('option', { key: item.id, value: item.id }, String(item.name || item.id))));
+
+      const modelSelect = h('select', {
+        value: model,
+        'aria-label': tr('maint.model.model'),
+        disabled: loading || saving || provider.length === 0,
+        onChange: (event) => changeModel(event.target.value),
+        style: { ...inputStyle, width: 'auto', minWidth: 200 },
+      },
+        h('option', { value: '' }, tr('maint.model.chooseModel')),
+        models.map((item) => h('option', { key: item.id, value: item.id }, String(item.name || item.id))));
+
+      const defaultEffort = modelInfo && typeof modelInfo.defaultEffort === 'string' ? modelInfo.defaultEffort : '';
+      const defaultEffortLabel = defaultEffort.length > 0
+        ? tr('maint.model.defaultEffort', { effort: defaultEffort })
+        : tr('maint.model.modelDefault');
+      const effortOptions = modelInfo && Array.isArray(modelInfo.efforts) ? modelInfo.efforts : [];
+      const effortSelect = h('select', {
+        value: effort,
+        'aria-label': tr('maint.model.effort'),
+        disabled: loading || saving || model.length === 0,
+        onChange: (event) => {
+          setEffort(event.target.value);
+          setSaved(false);
+          setSaveError(null);
+        },
+        style: { ...inputStyle, width: 'auto', minWidth: 180 },
+      },
+        h('option', { value: '' }, defaultEffortLabel),
+        effortOptions.map((item) => h('option', { key: String(item.id), value: String(item.id) }, String(item.name || item.id))));
+
+      const routeRow = mode === 'route'
+        ? h('div', { style: { ...rowStyle, marginTop: 10, alignItems: 'flex-end' } },
+            h('label', { style: { display: 'grid', gap: 4 } },
+              h('span', { style: labelStyle }, tr('maint.model.provider')),
+              providerSelect),
+            h('label', { style: { display: 'grid', gap: 4 } },
+              h('span', { style: labelStyle }, tr('maint.model.model')),
+              modelSelect),
+            h('label', { style: { display: 'grid', gap: 4 } },
+              h('span', { style: labelStyle }, tr('maint.model.effort')),
+              effortSelect))
+        : null;
+
+      const effectiveSection = h('div', { style: { marginTop: 12 } },
+        h('div', { style: labelStyle }, tr('maint.model.effective')),
+        effectiveText.length > 0
+          ? h('div', { style: valueStyle },
+              effectiveText,
+              effectiveSource.length > 0
+                ? h('span', { style: { ...labelStyle, marginLeft: 8 } }, '(' + effectiveSource + ')')
+                : null)
+          : (data && data.effectiveError ? null : h('div', { style: labelStyle }, tr('maint.model.none'))),
+        data && data.effectiveError
+          ? h('div', { style: { ...errorTextStyle, marginTop: 4 } }, tr('maint.model.effectiveError', { error: String(data.effectiveError) }))
+          : null);
+
+      const deploymentSection = h('div', { style: { marginTop: 10 } },
+        h('div', { style: labelStyle }, tr('maint.model.deployment')),
+        deploymentText.length > 0
+          ? h('div', { style: valueStyle }, deploymentText)
+          : h('div', { style: valueStyle }, tr('common.none')),
+        data && data.deploymentError
+          ? h('div', { style: { ...warnTextStyle, marginTop: 4 } }, tr('maint.model.deploymentError', { error: String(data.deploymentError) }))
+          : null);
+
+      return h('div', { style: cardStyle },
+        h('div', { style: titleStyle }, tr('maint.model.title')),
+        h('div', { style: { ...labelStyle, marginBottom: 8 } }, tr('maint.model.intro')),
+        loading ? h('div', { style: labelStyle }, tr('page.loading')) : null,
+        loadError !== null
+          ? h('div', { style: { ...errorTextStyle, marginBottom: 8 } }, tr('maint.model.loadError', { error: loadError }))
+          : null,
+        h('div', { style: { ...rowStyle, alignItems: 'flex-end' } },
+          h('label', { style: { display: 'grid', gap: 4 } },
+            h('span', { style: labelStyle }, tr('maint.model.mode')),
+            modeSelect)),
+        routeRow,
+        mode === 'route' && !loading && providers.length === 0
+          ? h('div', { style: { ...labelStyle, marginTop: 6 } }, tr('maint.model.none'))
+          : null,
+        h('div', { style: { ...rowStyle, marginTop: 12 } },
+          h('button', {
+            type: 'button',
+            style: canSave ? primaryButtonStyle : disabledButtonStyle,
+            disabled: !canSave,
+            onClick: () => { void save(); },
+          }, saving ? tr('maint.model.saving') : tr('maint.model.save'))),
+        saved && saveError === null
+          ? h('div', { style: { ...noticeTextStyle, marginTop: 8 } }, tr('maint.model.saved'))
+          : null,
+        saveError !== null
+          ? h('div', { style: { ...errorTextStyle, marginTop: 8 } }, tr('maint.model.saveError', { error: saveError }))
+          : null,
+        effectiveSection,
+        deploymentSection);
     }
 
     function MaintenanceTab(props) {
@@ -1701,6 +2613,8 @@ window.__ModuleLoader__.load({
 
       const counts = audit?.counts ?? { errors: 0, warnings: 0 };
       const issues = Array.isArray(audit?.issues) ? audit.issues : [];
+
+      const modelSection = h(MaintenanceModelCard, { key: 'model-card', tr });
 
       const auditSection = h('div', { style: cardStyle },
         h('div', { style: rowStyle },
@@ -1811,10 +2725,7 @@ window.__ModuleLoader__.load({
                         targets.length === 0
                           ? h('div', { style: valueStyle }, tr('common.none'))
                           : h('div', { style: { display: 'grid', gap: 2 } }, targets.map((target, index) => h('div', { key: index, style: monoStyle },
-                              enumLabel(tr, 'scope.', target.scope) + ' · ' + String(target.file)
-                              + (typeof target.revision === 'string' && target.revision.length > 0
-                                ? ' @ ' + target.revision.slice(0, 12)
-                                : '')))),
+                              enumLabel(tr, 'scope.', target.scope) + ' · ' + String(target.file)))),
                         proposal.rationale
                           ? h('div', { style: { marginTop: 6 } },
                               h('div', { style: labelStyle }, tr('maint.plan.rationale')),
@@ -1879,7 +2790,7 @@ window.__ModuleLoader__.load({
               : null)
         : null;
 
-      return h('div', null, auditSection, planSection, resultSection);
+      return h('div', null, modelSection, auditSection, planSection, resultSection);
     }
 
     function TrashTab(props) {

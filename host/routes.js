@@ -18,30 +18,13 @@ const MAX_BODY_CHARS = 1_000_000
  * @param {{ctx: object, service: import('./service.js').MemoryService, logger?: {warn: (message: string) => void}}} options
  */
 export function installMemoryRoutes({ ctx, service, logger }) {
+  // The web server allows one exact route per path, so methods sharing a path
+  // are dispatched inside a single handler.
+  const handlersByPath = new Map()
   const register = (method, path, run) => {
-    ctx.effect(() => ctx.webServer.register({
-      kind: 'exact',
-      path,
-      auth: 'required',
-      handler: async (req, res) => {
-        const actualMethod = String(req?.method ?? 'GET').toUpperCase()
-        if (actualMethod !== method) return methodNotAllowed(res)
-        try {
-          const url = new URL(String(req?.url ?? path), 'http://localhost')
-          const body = method === 'POST' ? await readJsonBody(req) : undefined
-          const result = await run({ query: url.searchParams, body: body ?? {} })
-          sendJson(res, 200, result ?? { ok: false, error: 'no result' })
-        } catch (error) {
-          const code = typeof error?.code === 'string' ? error.code : undefined
-          if (code !== undefined && code.startsWith('MEMORY_')) {
-            sendJson(res, 200, { ok: false, error: error.message, code })
-            return
-          }
-          logger?.warn?.(`dsh-memory: ${method} ${path} failed: ${error instanceof Error ? error.message : String(error)}`)
-          sendJson(res, 500, { ok: false, error: 'internal server error' })
-        }
-      },
-    }), `dsh-memory: ${method} ${path}`)
+    const handlers = handlersByPath.get(path) ?? new Map()
+    handlers.set(method, run)
+    handlersByPath.set(path, handlers)
   }
 
   register('GET', '/memory/status', () => service.status())
@@ -75,12 +58,49 @@ export function installMemoryRoutes({ ctx, service, logger }) {
   register('GET', '/memory/graph', ({ query }) => service.graph(query.get('root') ?? ''))
   register('GET', '/memory/audit', ({ query }) => service.audit(query.get('root') ?? ''))
 
+  register('GET', '/memory/maintenance/model', () => service.maintenanceModel())
+  register('POST', '/memory/maintenance/model', ({ body }) => {
+    if (body.clear === true || body.mode === null) return service.clearMaintenanceModel()
+    return service.setMaintenanceModel(body)
+  })
+  register('GET', '/memory/models', ({ query }) => service.discoverModels({
+    provider: query.get('provider') ?? '',
+    model: query.get('model') ?? '',
+  }))
+
   register('POST', '/memory/maintenance/plan', ({ body }) => service.planMaintenance(body.root))
   register('POST', '/memory/maintenance/apply', ({ body }) => service.applyMaintenance(
     body.root,
     body.planId,
     body.proposalIds,
   ))
+
+  for (const [path, handlers] of handlersByPath) {
+    ctx.effect(() => ctx.webServer.register({
+      kind: 'exact',
+      path,
+      auth: 'required',
+      handler: async (req, res) => {
+        const actualMethod = String(req?.method ?? 'GET').toUpperCase()
+        const run = handlers.get(actualMethod)
+        if (typeof run !== 'function') return methodNotAllowed(res)
+        try {
+          const url = new URL(String(req?.url ?? path), 'http://localhost')
+          const body = actualMethod === 'POST' ? await readJsonBody(req) : undefined
+          const result = await run({ query: url.searchParams, body: body ?? {} })
+          sendJson(res, 200, result ?? { ok: false, error: 'no result' })
+        } catch (error) {
+          const code = typeof error?.code === 'string' ? error.code : undefined
+          if (code !== undefined && code.startsWith('MEMORY_')) {
+            sendJson(res, 200, { ok: false, error: error.message, code })
+            return
+          }
+          logger?.warn?.(`dsh-memory: ${actualMethod} ${path} failed: ${error instanceof Error ? error.message : String(error)}`)
+          sendJson(res, 500, { ok: false, error: 'internal server error' })
+        }
+      },
+    }), `dsh-memory: ${path}`)
+  }
 }
 
 async function readJsonBody(req) {

@@ -1,6 +1,6 @@
 # dsh-memory-v2
 
-File-based long-term memory for DeepSeek Harness agents. Each memory is one Markdown file with top-level frontmatter; every prompt receives the always-on rule layers and the on-demand `MEMORY.md` index, and the model reads full bodies on demand with the `memory` tool.
+File-based long-term memory for DeepSeek Harness agents. Each memory is one Markdown file with top-level frontmatter; every prompt receives the always-on rule layers and a compact recall list of on-demand memories, and the model reads full bodies on demand with the `memory` tool.
 
 ## Before you enable
 
@@ -20,10 +20,10 @@ The bundle inserts one Loader row, `dsh-memory`, and serves the Web settings pag
 ## Features
 
 - User memory shared across workspaces (`<storageRoot>/user/memory/`) and project memory per workspace (`<storageRoot>/projects/<workspace-key>/memory/`).
-- Two injection layers: `always-on.md` injects its rule lines into every prompt; on-file memories contribute only one line to `MEMORY.md`, and the model reads the body when the topic comes up.
+- Two injection layers: `always-on.md` injects its rule lines into every prompt; on-file memories contribute one compact recall line (name, description, tags) derived from their metadata, while `MEMORY.md` remains the host-maintained storage index, and the model reads the body when the topic comes up.
 - Three orthogonal dimensions per memory: `type` (`semantic` / `episodic` / `procedural`), `scope` (`user` / `project`), and `layer` (`always-on` / `on-file`).
-- Relationships are computed live from files: shared tags (undirected tag edge), `[[name]]` links (directed link edge), and `supersedes` (new to old).
-- The `memory` tool offers `list`, `read`, `add`, `update`, `search`, `discard`, and `audit`.
+- Relationships are computed live from files: shared tags (undirected tag edge), `[[name]]` links (directed link edge), and `supersedes` (new to old). The settings graph draws tags shared by at least two memories as hubs and leaves single-use tags out so isolated memories stay isolated.
+- The `memory` tool offers `list`, `read`, `add`, `update`, `search`, and `discard`; versions stay host-side and structural audits run in the Maintenance panel.
 - Manual maintenance produces proposals from the model; nothing changes until you select and apply them.
 - A settings page at **Settings → Memory** browses and edits everything from the browser.
 
@@ -34,9 +34,9 @@ Open **Settings → Memory**. The page provides:
 1. Root selector (`user`, each project workspace, each active session) and refresh.
 2. Memory list with filters for scope, status, type, layer, and tag, plus free-text search.
 3. Detail view with metadata, body lines, and a per-line delete button (for `always-on.md`, deleting a line removes that rule).
-4. Metadata and body editing (title, description, tags, body) with optimistic revision checks; discard, restore, and delete to trash.
-5. Inline SVG relationship graph with tag, link, and supersedes edges; active nodes use solid lines, discarded nodes use dashed lines; click a node to open that memory.
-6. Maintenance panel: run the structural audit, generate proposals (calls the model once), tick proposals and apply them, with rationale, targets, change summaries, skipped and failed items, and backup paths. Only low-risk proposals (`update`, `retag`, `link`) are ticked by default; destructive or scope-changing proposals (`discard`, `delete`, `merge`, `move-scope`) must be ticked explicitly, and the apply button stays disabled while nothing is selected.
+4. Metadata and body editing (title, description, tags, body) with optimistic conflict checks; discard, restore, and delete to trash.
+5. Interactive SVG relationship graph with tag hubs, link and supersedes edges, deterministic force layout, drag to pin, pan, zoom, fit, re-layout, filter, and label focus; positions are stored per view.
+6. Maintenance panel: choose the maintenance model and default reasoning effort (follow DSH default or pick a provider/model route), run the structural audit, generate proposals (calls the model once), tick proposals and apply them, with rationale, targets, change summaries, skipped and failed items, and backup paths. Only low-risk proposals (`update`, `retag`, `link`) are ticked by default; destructive or scope-changing proposals (`discard`, `delete`, `merge`, `move-scope`) must be ticked explicitly, and the apply button stays disabled while nothing is selected.
 7. Trash panel: list batches, restore one file, or empty a batch or the whole trash.
 
 ## Configuration
@@ -48,9 +48,11 @@ The `cordis.patch.yml` row `dsh-memory` writes every key with its default. All k
 | `enabled` | `true` | Master switch. When `false`, only the settings routes stay available. |
 | `storageRoot` | `''` | Memory root directory. Empty uses `$DSH_HOME/memories`, then `~/.dsh/memories`. |
 | `injectRules` | `true` | Control the always-on rule layer. When `false`, the always-on rules are omitted from prompts. |
-| `injectIndex` | `true` | Control the on-demand index layer. When `false`, the `MEMORY.md` index is omitted from prompts. |
+| `injectIndex` | `true` | Control the on-demand index layer. When `false`, the compact recall list derived from on-demand memories is omitted from prompts. |
 | `allowMemoryWrites` | `true` | Allow the agent to write memory files under the memory roots. |
-| `maintenanceModel` | `''` | Model used for maintenance proposals. Empty uses the current default model. |
+| `maintenanceProvider` | `''` | LLM provider id for maintenance proposals. Must be set with `maintenanceModel`. |
+| `maintenanceModel` | `''` | Model id for maintenance proposals. Empty follows the DSH default model. |
+| `maintenanceReasoningEffort` | `''` | Reasoning effort id for the maintenance model. Empty uses the model's default effort. |
 | `alwaysOnUserLines` | `40` | User always-on line budget. |
 | `alwaysOnUserChars` | `4000` | User always-on character budget. |
 | `alwaysOnProjectLines` | `20` | Project always-on line budget. |
@@ -60,9 +62,9 @@ The `cordis.patch.yml` row `dsh-memory` writes every key with its default. All k
 | `bodyChars` | `2000` | Maximum body length for one on-file memory. |
 | `maxActivePerScope` | `100` | Maximum active on-file memories per scope. |
 
-Budget overruns on tool writes are rejected; direct file writes are caught by the audit and reported; over-budget injections are truncated with a notice.
+Budget overruns on tool writes are rejected with the current usage; direct file writes are caught by the audit in the Maintenance panel; over-budget injections are truncated with a notice.
 
-Injection layout: when the plugin is enabled, the `Memory` instruction section is always injected into the system prompt, regardless of `injectRules` and `injectIndex`. `MemoryIndex` is registered as a required runtime context (`required: true`) so an optional runtime-context switch cannot drop it; its content carries the always-on rule layer when `injectRules` is true and the on-demand index layer when `injectIndex` is true.
+Injection layout: when the plugin is enabled, the `Memory` instruction section is always injected into the system prompt, regardless of `injectRules` and `injectIndex`. `MemoryIndex` is registered as a required runtime context (`required: true`) so an optional runtime-context switch cannot drop it; its content carries the always-on rule layer when `injectRules` is true and the on-demand recall layer when `injectIndex` is true.
 
 ## Data format
 
@@ -78,5 +80,5 @@ The authoritative format and tool specification is [docs/memory-format.md](docs/
 
 - Maintenance is manual. The model is called only when you click generate proposals in the Maintenance panel; no background job rewrites memory on its own.
 - The model can only discard a memory (`status: invalid`). It cannot delete a memory; deletion is reserved for the user in the settings page.
-- Applying proposals checks every target revision first; proposals whose target changed in the meantime are skipped and reported.
+- Applying proposals compares each target against the snapshot taken when the plan was generated; proposals whose target changed in the meantime are skipped and reported.
 - The settings page requires the host's loopback HTTP routes; the agent tool and prompt injection keep working without opening the page.

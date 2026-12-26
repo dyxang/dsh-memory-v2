@@ -45,9 +45,10 @@ import {
 } from '../src/paths.js';
 import { withRootLock, atomicWriteFile, ensureDir } from '../src/fs.js';
 import { MemoryStore, revisionOf } from '../src/store.js';
-import { buildGraph, neighborsFor, danglingLinks } from '../src/graph.js';
+import { buildGraph, buildGraphView, neighborsFor, danglingLinks } from '../src/graph.js';
 import { auditMemory } from '../src/audit.js';
-import { formatPromptView, alwaysOnUsage } from '../src/layers.js';
+import { alwaysOnUsage } from '../src/layers.js';
+import { formatAgentPromptView } from '../src/agent-view.js';
 import {
   buildMemoryContent,
   buildMaintenancePrompt,
@@ -161,7 +162,9 @@ test('constants: exported enums, defaults and budget helpers', () => {
     injectRules: true,
     injectIndex: true,
     allowMemoryWrites: true,
+    maintenanceProvider: '',
     maintenanceModel: '',
+    maintenanceReasoningEffort: '',
     alwaysOnUserLines: 40,
     alwaysOnUserChars: 4000,
     alwaysOnProjectLines: 20,
@@ -1232,10 +1235,21 @@ test('graph: danglingLinks reports unresolved link targets only', () => {
 });
 
 // ---------------------------------------------------------------------------
-// layers
+// agent view
 // ---------------------------------------------------------------------------
 
-test('layers: formatPromptView renders sections with prefixes and budgets', () => {
+function promptEntry(file, overrides = {}) {
+  const meta = memoryMeta({
+    name: nameOf(file),
+    scope: overrides.scope ?? 'project',
+    layer: overrides.layer ?? 'on-file',
+    status: overrides.status ?? 'active',
+    ...overrides,
+  });
+  return { file, valid: true, meta, body: 'ignored body' };
+}
+
+test('agent-view: renders rules and compact index lines with prefixes and budgets', () => {
   const limits = {
     alwaysOn: {
       user: { lines: 2, chars: 100 },
@@ -1245,14 +1259,17 @@ test('layers: formatPromptView renders sections with prefixes and budgets', () =
     bodyChars: 2000,
     maxActivePerScope: 100,
   };
-  const view = formatPromptView({
+  const view = formatAgentPromptView({
     user: {
       alwaysOnRules: ['u1', 'u2', 'u3'],
-      indexLines: ['- [U1](u1.md) — du · #u'],
+      entries: [promptEntry('u1.md', { scope: 'user', name: 'u1', description: 'du', tags: ['u'], title: 'UTitle' })],
     },
     project: {
       alwaysOnRules: ['p1', 'p2'],
-      indexLines: ['- [P1](p1.md) — dp · #p', '- [P2](p2.md) — dp2 · #p'],
+      entries: [
+        promptEntry('p1.md', { name: 'p1', description: 'dp', tags: ['p'], title: 'PTitle' }),
+        promptEntry('p2.md', { name: 'p2', description: 'dp2', tags: ['p'] }),
+      ],
     },
     limits,
   });
@@ -1260,38 +1277,48 @@ test('layers: formatPromptView renders sections with prefixes and budgets', () =
   assert.ok(view.includes('## Always on — how you work'));
   assert.ok(view.includes('### User — all workspaces'));
   assert.ok(view.includes('### This workspace'));
-  assert.ok(view.includes('## On file — read a body when its topic comes up'));
+  assert.ok(view.includes('## On file — descriptions for recall'));
 
   const userSection = view.slice(view.indexOf('### User — all workspaces'), view.indexOf('### This workspace'));
   assert.ok(userSection.includes('u1'));
   assert.ok(userSection.includes('u2'));
   assert.equal(userSection.includes('u3'), false);
-  assert.ok(userSection.includes('1 more rule truncated'));
-  assert.ok(userSection.includes('2 lines / 100 chars'));
+  assert.ok(userSection.includes('1 more user rules omitted'));
 
   const projectSection = view.slice(view.indexOf('### This workspace'), view.indexOf('## On file'));
   assert.ok(projectSection.includes('p1'));
   assert.equal(projectSection.includes('p2'), false);
-  assert.ok(projectSection.includes('1 more rule truncated'));
-  assert.ok(projectSection.includes('1 lines / 100 chars'));
+  assert.ok(projectSection.includes('1 more workspace rules omitted'));
 
-  const onFile = view.slice(view.indexOf('## On file — read a body when its topic comes up'));
-  assert.ok(onFile.includes('[user] - [U1](u1.md) — du · #u'));
-  assert.ok(onFile.includes('- [P1](p1.md) — dp · #p'));
-  assert.equal(onFile.includes('- [P2](p2.md)'), false);
-  assert.ok(onFile.includes('1 more index entry truncated'));
-  assert.ok(onFile.indexOf('[user]') < onFile.indexOf('- [P1]'));
+  const onFile = view.slice(view.indexOf('## On file — descriptions for recall'));
+  assert.ok(onFile.includes('[user] u1 — du #u'));
+  assert.ok(onFile.includes('p1 — dp #p'));
+  assert.equal(onFile.includes('p2 — dp2'), false);
+  assert.equal(onFile.includes('PTitle'), false, 'titles stay out of the agent view');
+  assert.equal(onFile.includes('u1.md'), false, 'file names stay out of the agent view');
+  assert.equal(onFile.includes('ignored body'), false, 'bodies stay out of the agent view');
+  assert.equal(onFile.includes('revision'), false);
+  assert.ok(onFile.includes('1 more memories omitted'));
+  assert.ok(onFile.indexOf('[user]') < onFile.indexOf('p1 —'));
 });
 
-test('layers: formatPromptView without truncation and alwaysOnUsage', () => {
-  const view = formatPromptView({
-    user: { alwaysOnRules: ['u1'], indexLines: [] },
-    project: { alwaysOnRules: ['p1'], indexLines: ['- [P](p.md) — d · #p'] },
+test('agent-view: only active on-file entries appear and alwaysOnUsage stays intact', () => {
+  const view = formatAgentPromptView({
+    user: { alwaysOnRules: ['u1'], entries: [] },
+    project: {
+      alwaysOnRules: ['p1'],
+      entries: [
+        promptEntry('active.md', { name: 'active', description: 'keep', tags: ['k'] }),
+        promptEntry('invalid.md', { name: 'invalid', description: 'drop', status: 'invalid', tags: ['k'] }),
+        promptEntry('always-on.md', { name: 'always-on', description: 'drop', layer: 'always-on', tags: ['k'] }),
+      ],
+    },
     limits: DEFAULT_LIMITS,
   });
-  assert.ok(!view.includes('truncated'));
-  assert.ok(view.includes('u1'));
-  assert.ok(view.includes('p1'));
+  assert.ok(view.includes('active — keep #k'));
+  assert.equal(view.includes('invalid — drop'), false);
+  assert.equal(view.includes('always-on — drop'), false);
+  assert.ok(!view.includes('omitted'));
 
   const usage = alwaysOnUsage(['a', 'bb'], { lines: 2, chars: 3 });
   assert.deepEqual(usage, {
@@ -1306,9 +1333,9 @@ test('layers: formatPromptView without truncation and alwaysOnUsage', () => {
   assert.equal(alwaysOnUsage(['', '  ', 'a'], { lines: 1, chars: 1 }).lines, 1);
   assert.equal(alwaysOnUsage([], { lines: 0, chars: 0 }).overBudget, false);
 
-  const charLimited = formatPromptView({
-    user: { alwaysOnRules: ['abc', 'def', 'g'], indexLines: [] },
-    project: { alwaysOnRules: [], indexLines: [] },
+  const charLimited = formatAgentPromptView({
+    user: { alwaysOnRules: ['abc', 'def', 'g'], entries: [] },
+    project: { alwaysOnRules: [], entries: [] },
     limits: {
       alwaysOn: { user: { lines: 10, chars: 5 }, project: { lines: 10, chars: 5 } },
       index: { lines: 10, chars: 10 },
@@ -1320,18 +1347,21 @@ test('layers: formatPromptView without truncation and alwaysOnUsage', () => {
   );
   assert.ok(section.includes('abc'));
   assert.equal(section.includes('def'), false);
-  assert.ok(section.includes('2 more rules truncated'));
+  assert.ok(section.includes('2 more user rules omitted'));
 });
 
-test('layers: formatPromptView includeRules/includeIndex omit blocks without stray headings', () => {
+test('agent-view: includeRules/includeIndex omit blocks without stray headings', () => {
   const input = {
     user: {
       alwaysOnRules: ['u-rule-1', 'u-rule-2', 'u-rule-3'],
-      indexLines: ['- [U1](u1.md) — du · #u'],
+      entries: [promptEntry('u1.md', { scope: 'user', name: 'u1', description: 'du', tags: ['u'] })],
     },
     project: {
       alwaysOnRules: ['p-rule-1', 'p-rule-2'],
-      indexLines: ['- [P1](p1.md) — dp · #p', '- [P2](p2.md) — dp2 · #p'],
+      entries: [
+        promptEntry('p1.md', { name: 'p1', description: 'dp', tags: ['p'] }),
+        promptEntry('p2.md', { name: 'p2', description: 'dp2', tags: ['p'] }),
+      ],
     },
     limits: {
       alwaysOn: { user: { lines: 2, chars: 100 }, project: { lines: 1, chars: 100 } },
@@ -1341,43 +1371,43 @@ test('layers: formatPromptView includeRules/includeIndex omit blocks without str
     },
   };
 
-  const both = formatPromptView(input);
+  const both = formatAgentPromptView(input);
   assert.ok(both.includes('## Always on — how you work'));
   assert.ok(both.includes('### User — all workspaces'));
   assert.ok(both.includes('### This workspace'));
-  assert.ok(both.includes('## On file — read a body when its topic comes up'));
+  assert.ok(both.includes('## On file — descriptions for recall'));
   assert.ok(both.includes('u-rule-1'));
   assert.ok(both.includes('u-rule-2'));
   assert.equal(both.includes('u-rule-3'), false);
   assert.ok(both.includes('p-rule-1'));
   assert.equal(both.includes('p-rule-2'), false);
-  assert.ok(both.includes('1 more rule truncated'));
-  assert.ok(both.includes('[user] - [U1](u1.md) — du · #u'));
-  assert.equal(both.includes('- [P1](p1.md)'), false);
-  assert.ok(both.includes('2 more index entries truncated'));
+  assert.ok(both.includes('1 more workspace rules omitted'));
+  assert.ok(both.includes('[user] u1 — du #u'));
+  assert.equal(both.includes('p1 — dp'), false);
+  assert.ok(both.includes('2 more memories omitted'));
 
-  const rulesOnly = formatPromptView({ ...input, includeIndex: false });
+  const rulesOnly = formatAgentPromptView({ ...input, includeIndex: false });
   assert.ok(rulesOnly.includes('## Always on — how you work'));
   assert.equal(rulesOnly.includes('## On file'), false);
-  assert.equal(rulesOnly.includes('[user]'), false);
-  assert.equal(rulesOnly.includes('index entr'), false);
+  assert.equal(rulesOnly.includes('[user] u1'), false);
+  assert.equal(rulesOnly.includes('memories omitted'), false);
   assert.ok(rulesOnly.includes('u-rule-1'));
   assert.equal(rulesOnly.endsWith('\n'), false);
 
-  const indexOnly = formatPromptView({ ...input, includeRules: false });
+  const indexOnly = formatAgentPromptView({ ...input, includeRules: false });
   assert.equal(indexOnly.includes('## Always on'), false);
   assert.equal(indexOnly.includes('### User — all workspaces'), false);
   assert.equal(indexOnly.includes('### This workspace'), false);
   assert.equal(indexOnly.includes('u-rule'), false);
   assert.equal(indexOnly.includes('p-rule'), false);
-  assert.ok(indexOnly.startsWith('## On file — read a body when its topic comes up\n'));
-  assert.ok(indexOnly.includes('[user] - [U1](u1.md) — du · #u'));
-  assert.ok(indexOnly.includes('2 more index entries truncated'));
+  assert.ok(indexOnly.startsWith('## On file — descriptions for recall\n'));
+  assert.ok(indexOnly.includes('[user] u1 — du #u'));
+  assert.ok(indexOnly.includes('2 more memories omitted'));
 
-  const neither = formatPromptView({ ...input, includeRules: false, includeIndex: false });
+  const neither = formatAgentPromptView({ ...input, includeRules: false, includeIndex: false });
   assert.equal(neither, '');
-  assert.equal(formatPromptView({ ...input, includeRules: true, includeIndex: true }), both);
-  assert.equal(formatPromptView(input), both);
+  assert.equal(formatAgentPromptView({ ...input, includeRules: true, includeIndex: true }), both);
+  assert.equal(formatAgentPromptView(input), both);
 });
 
 // ---------------------------------------------------------------------------
@@ -1769,49 +1799,19 @@ test('audit: is read-only', async t => {
 // prompt
 // ---------------------------------------------------------------------------
 
-test('prompt: buildMemoryContent covers roots, fields, dimensions, budgets, gates and actions', () => {
-  const limits = limitsFor(
-    normalizeConfig({
-      alwaysOnUserLines: 7,
-      alwaysOnUserChars: 700,
-      alwaysOnProjectLines: 3,
-      alwaysOnProjectChars: 300,
-      indexLines: 11,
-      indexChars: 1100,
-      bodyChars: 222,
-      maxActivePerScope: 9,
-    }),
-  );
-  const text = buildMemoryContent({
-    userRoot: '/mem/user/memory',
-    projectRoot: '/mem/projects/project-x/memory',
-    limits,
-  });
-  assert.ok(text.includes('/mem/user/memory'));
-  assert.ok(text.includes('/mem/projects/project-x/memory'));
-  for (const field of ['name', 'title', 'description', 'type', 'scope', 'layer', 'tags', 'status', 'created', 'updated', 'source', 'supersedes']) {
-    assert.ok(text.includes(`\`${field}\``), field);
-  }
-  for (const value of ['semantic', 'episodic', 'procedural', 'user', 'project', 'always-on', 'on-file']) {
-    assert.ok(text.includes(value), value);
-  }
+test('prompt: buildMemoryContent keeps policy and leaves schema and storage details to the tool', () => {
+  const text = buildMemoryContent();
+  assert.ok(text.includes('## Memory'));
+  assert.ok(text.includes('`user` scope'));
+  assert.ok(text.includes('`project` scope'));
+  assert.ok(text.includes('`always-on`'));
+  assert.ok(text.includes('`on-file`'));
   assert.ok(text.includes('[[name]]'));
-  assert.ok(text.includes('shared tags'));
-  assert.ok(text.includes('MEMORY.md'));
-  assert.ok(text.includes('Never edit `MEMORY.md`'));
-  assert.ok(text.includes('discard'));
-  assert.ok(text.includes('never delete'));
-  assert.ok(text.includes('7 lines / 700 chars'));
-  assert.ok(text.includes('3 lines / 300 chars'));
-  assert.ok(text.includes('11 lines / 1100 chars'));
-  assert.ok(text.includes('222 chars'));
-  assert.ok(text.includes('9'));
-  for (const action of ['list', 'read', 'add', 'update', 'search', 'discard', 'audit']) {
-    assert.ok(text.includes(`\`${action}\``), action);
+  assert.ok(text.includes('Memory settings'));
+  assert.ok(text.includes('do not edit memory files directly'));
+  for (const secret of ['created', 'updated', 'source', 'supersedes', 'semantic', 'episodic', 'procedural', '/mem/user', '200 lines', 'MEMORY.md']) {
+    assert.equal(text.includes(secret), false, secret);
   }
-  const fallback = buildMemoryContent({ userRoot: '/u', projectRoot: '/p' });
-  assert.ok(fallback.includes('/u'));
-  assert.ok(fallback.includes('200 lines / 25000 chars'));
 });
 
 test('prompt: buildMaintenancePrompt includes schema, kinds, audit issues and memories', () => {
@@ -1860,7 +1860,8 @@ test('prompt: buildMaintenancePrompt includes schema, kinds, audit issues and me
   assert.ok(user.includes('## Audit issues'));
   assert.ok(user.includes('ISOLATED_NODE'));
   assert.ok(user.includes('alpha.md'));
-  assert.ok(user.includes('rev-alpha'));
+  assert.equal(user.includes('rev-alpha'), false);
+  assert.equal(user.includes('revision'), false);
   assert.ok(user.includes('alpha body'));
   assert.ok(user.includes('Memories (JSON)'));
 
@@ -1880,6 +1881,25 @@ test('prompt: buildMaintenancePrompt includes schema, kinds, audit issues and me
   assert.ok(storeShaped.user.includes('"scope": "project"'));
   assert.ok(storeShaped.user.includes('b body'));
   assert.ok(storeShaped.user.includes('(none)'));
+  assert.equal(storeShaped.user.includes('"created"'), false);
+  assert.equal(storeShaped.user.includes('"updated"'), false);
+  assert.equal(storeShaped.user.includes('"status"'), false);
+  assert.equal(storeShaped.user.includes('2026-12-25'), false);
+
+  const alwaysOnPrompt = buildMaintenancePrompt({
+    memories: [
+      {
+        file: 'always-on.md',
+        revision: 'r-rule',
+        meta: memoryMeta({ name: 'always-on', layer: 'always-on', tags: ['rules'] }),
+        body: 'rule body',
+      },
+    ],
+    audit: [],
+    limits: DEFAULT_LIMITS,
+  });
+  assert.equal(alwaysOnPrompt.user.includes('always-on.md'), false);
+  assert.equal(alwaysOnPrompt.user.includes('rule body'), false);
 });
 
 test('prompt: parseMaintenanceResponse tolerates prose and fences and validates proposals', () => {
@@ -1889,14 +1909,14 @@ test('prompt: parseMaintenanceResponse tolerates prose and fences and validates 
         id: 'whatever',
         kind: 'update',
         scope: 'project',
-        targets: [{ file: 'alpha.md', scope: 'project', revision: 'r1' }],
+        targets: [{ file: 'alpha.md', scope: 'project' }],
         rationale: 'better title',
         changes: { title: 'New' },
       },
       {
         kind: 'move-scope',
         scope: 'project',
-        targets: [{ file: 'beta.md', scope: 'project', revision: 'r2' }],
+        targets: [{ file: 'beta.md', scope: 'project' }],
         rationale: 'user level',
         changes: { toScope: 'user' },
       },
@@ -1909,6 +1929,7 @@ test('prompt: parseMaintenanceResponse tolerates prose and fences and validates 
   assert.equal(parsed.proposals[1].id, 'p2');
   assert.equal(parsed.proposals[1].changes.toScope, 'user');
   assert.equal(parsed.proposals[0].rationale, 'better title');
+  assert.equal(Object.hasOwn(parsed.proposals[0].targets[0], 'revision'), false);
 
   const fenced = parseMaintenanceResponse(
     `Here is the plan:\n\`\`\`json\n${JSON.stringify(raw)}\n\`\`\`\nDone.`,
@@ -1938,7 +1959,7 @@ test('prompt: parseMaintenanceResponse tolerates prose and fences and validates 
     JSON.stringify({
       proposals: [
         { kind: 'nonsense', targets: [{ file: 'a.md', scope: 'project', revision: 'r' }] },
-        { kind: 'update', targets: [{ file: 'b.md', scope: 'project' }], changes: { title: 'x' } },
+        { kind: 'update', targets: [{ file: 'b.md', scope: 'project' }], changes: {} },
         { kind: 'update', targets: [{ file: 'c.md', scope: 'project', revision: 'r' }], changes: { tags: ['Bad Tag'] } },
         { kind: 'merge', targets: [{ file: 'd.md', scope: 'project', revision: 'r' }], changes: { body: 'x' } },
         { kind: 'update', targets: [{ file: 'e.md', scope: 'project', revision: 'r' }], changes: {} },
@@ -2680,4 +2701,56 @@ test('maintenance: delete restores trashed files on partial failure and reports 
   assert.equal(trash.length, 1);
   assert.equal(trash[0].files[0].file, 'alpha.md');
   assert.equal((await fx2.userStore.readFile('gamma.md')).revision, fx2.gamma.revision);
+});
+
+test('graph view: shared tags become hubs and unique tags leave isolated memories alone', () => {
+  const { userEntries, projectEntries } = sampleGraph();
+  const lonely = graphEntry('lonely.md', { scope: 'project', tags: ['lonely'], body: '' });
+  const view = buildGraphView({ userEntries, projectEntries: [...projectEntries, lonely] });
+
+  const memoryNodes = view.nodes.filter(node => node.kind === 'memory');
+  const tagNodes = view.nodes.filter(node => node.kind === 'tag');
+  assert.equal(memoryNodes.length, 9);
+  assert.ok(memoryNodes.every(node => node.id.includes(':')));
+  assert.deepEqual(tagNodes.map(node => node.id), ['tag:p', 'tag:shared', 'tag:u']);
+  assert.deepEqual(Object.fromEntries(tagNodes.map(node => [node.label, node.count])), {
+    p: 3,
+    shared: 2,
+    u: 3,
+  });
+  assert.equal(view.nodes.some(node => node.id === 'tag:lonely'), false);
+  assert.equal(view.nodes.some(node => node.id === 'tag:unique'), false);
+
+  const tagEdges = view.edges.filter(edge => edge.kind === 'tag');
+  assert.equal(tagEdges.length, 8);
+  assert.ok(tagEdges.every(edge => edge.target.startsWith('tag:') && !edge.source.startsWith('tag:')));
+  assert.ok(tagEdges.every(edge => view.nodes.find(node => node.id === edge.target)?.kind === 'tag'));
+  assert.ok(view.edges.every(edge => edge.kind !== 'tag' || edge.source !== edge.target));
+
+  assert.ok(view.edges.some(
+    edge => edge.kind === 'link' && edge.source === 'user:user-a.md' && edge.target === 'user:user-b.md',
+  ));
+  assert.ok(view.edges.some(
+    edge => edge.kind === 'supersedes' && edge.source === 'project:proj-c.md' && edge.target === 'project:proj-b.md',
+  ));
+  assert.deepEqual(view.isolated, ['project:lonely.md']);
+
+  const names = view.edges.map(edge => `${edge.kind}|${edge.source}|${edge.target}`);
+  assert.equal(new Set(names).size, names.length);
+});
+
+test('maintenance: rejects proposals that target the always-on file', async t => {
+  const fx = await maintenanceFixture(t);
+  const result = await applyProposal(
+    {
+      kind: 'update',
+      targets: [{ file: 'always-on.md', scope: 'project', revision: 'any' }],
+      changes: { title: 'x' },
+    },
+    { userStore: fx.userStore, projectStore: fx.projectStore },
+  );
+  assert.deepEqual(result, {
+    ok: false,
+    error: 'always-on rules are not part of maintenance proposals: always-on.md',
+  });
 });

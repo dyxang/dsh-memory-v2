@@ -2,7 +2,7 @@
 
 import { SCOPES } from './constants.js';
 import { renderMemoryFile, today } from './format.js';
-import { isSafeMemoryFile } from './paths.js';
+import { isAlwaysOnFile, isSafeMemoryFile } from './paths.js';
 
 const PROPOSAL_KINDS = ['update', 'retag', 'link', 'merge', 'discard', 'delete', 'move-scope'];
 
@@ -303,6 +303,9 @@ export async function applyProposal(proposal, { userStore, projectStore } = {}) 
     }
     if (!isSafeMemoryFile(target.file)) {
       return { ok: false, error: `invalid target file: ${String(target.file)}` };
+    }
+    if (isAlwaysOnFile(target.file)) {
+      return { ok: false, error: `always-on rules are not part of maintenance proposals: ${target.file}` };
     }
     if (!target.revision) return { ok: false, error: `target revision is required: ${target.file}` };
     if (!stores[target.scope]) {

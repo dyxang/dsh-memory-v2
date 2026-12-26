@@ -7,7 +7,9 @@
         injectRules: true
         injectIndex: true
         allowMemoryWrites: true
+        maintenanceProvider: ''
         maintenanceModel: ''
+        maintenanceReasoningEffort: ''
         alwaysOnUserLines: 40
         alwaysOnUserChars: 4000
         alwaysOnProjectLines: 20

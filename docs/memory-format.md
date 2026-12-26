@@ -9,7 +9,7 @@
 - 工作区项目记忆：`<storageRoot>/projects/<workspace-key>/memory/`，`scope: project`。
   - `workspace-key` 优先为 `project-<workspaceId>`；拿不到工作区 id 时用 `<目录名slug>-<cwd sha256 前 16 位>`。
 - 每个记忆根的直接子文件是记忆；点开头的目录（`.trash`、`.backup` 等）不扫描。
-- 回收站：`<根>/.trash/<时间戳>/`；整理前备份：`<根>/.backup/<时间戳>/`。
+- 回收站：`<根>/.trash/<时间戳>/`；整理前备份：`<根>/.backup/<时间戳>-maintenance/`。
 
 ## 2. 文件命名与索引
 
@@ -92,11 +92,11 @@ source: manual
 ## 6. 标签与链接
 
 - 标签：`^[a-z0-9]+(?:-[a-z0-9]+)*$`，1 到 32 字符，写进 frontmatter 数组。
-- 两个激活节点共享标签即连一条无向同类边。
+- 两个记忆共享标签时，语义图（工具邻居查询）连一条无向同类边；设置页展示图把被至少两条记忆共享的标签汇成一个枢纽节点，记忆到标签连归属边，不再生成两两完全图边；只有一条记忆使用的标签不画枢纽，让孤立记忆保持无连接。
 - 正文中的 `[[name]]` 形成从引用方到被引用方的有向引用边；支持 `[[name|显示文字]]`。
-- 目标不存在记为悬空链接，不阻止写入，由审计报告。
+- 目标不存在记为悬空链接，不阻止写入，由结构检查报告。
 - `supersedes: old-name` 形成替代边，写入成功后旧记忆 `status` 变为 `invalid`。
-- 每个激活记忆至少 1 个标签；孤立节点（无链接、无反链、无共享标签）由审计列出。
+- 每个激活记忆至少 1 个标签；孤立节点（无链接、无反链、无共享标签）由结构检查列出。
 - 关系图由文件实时计算，不存边表，不使用向量或图数据库。
 
 ## 7. 生命周期
@@ -105,7 +105,7 @@ source: manual
 - `invalid`（丢弃）：文件原地保留，移出索引、注入和默认检索；后台可恢复；图上虚线。
 - 删除：文件移入 `<根>/.trash/<时间戳>/` 并移出索引；后台回收站可恢复或彻底清空。
 - 模型只能丢弃，不能删除；删除只由用户在后台执行。
-- 整理应用前把两个根备份到 `<根>/.backup/<时间戳>/`。
+- 整理应用前把两个根备份到 `<根>/.backup/<YYYYMMDD-HHmmss>-maintenance/`。
 
 ## 8. 预算
 
@@ -121,15 +121,15 @@ source: manual
 
 ## 9. memory 工具
 
-动作：`list`、`read`、`add`、`update`、`search`、`discard`、`audit`。
+动作：`list`、`read`、`add`、`update`、`search`、`discard`。工具不暴露 revision、存储路径等内部令牌；版本号由宿主保存并在写入前校验，结构检查在设置页整理面板运行（`GET /memory/audit`）。
 
-- `list`：按作用域返回条目，带 file、name、title、description、type、layer、tags、status、links 数。
-- `read`：返回正文、revision、标签、出链、反链、同标签邻居指针（不返回邻居正文）。
+- `list`：按作用域返回条目，带 scope、file、name、title、description、type、layer、tags、status、updated。
+- `read`：返回 file、scope、title、description、tags 和正文；默认不返回关系，传 `related: true` 才附带出链、反链和同标签邻居指针（不返回邻居正文）。
 - `add`：创建 on-file 记忆，必填 file、title、description、type、scope、layer、tags（至少一个）、body；可选 supersedes。`layer: always-on` 时把 body 规则行追加到该作用域 `always-on.md`。
-- `update`：锚点替换 `old_string`、`new_string`，可带 `expected_revision`，可改 `title`、`description`、`tags`；不能改 scope、type、layer、name。
-- `search`：`query` 子串加 `tag`、`scope`、`type`、`layer` 过滤，至少一个条件；可选 `expand: 1`。
-- `discard`：把 on-file 记忆标为 `invalid`；常驻文件不能用 discard，改规则用 update。
-- `audit`：只读结构检查，报告孤立节点、悬空链接、重复、缺索引、悬空索引、超预算、格式错误和可疑作用域内容。
+- `update`：锚点替换 `old_string`、`new_string`，可改 `title`、`description`、`tags`；不能改 scope、type、layer、name。不需要传版本号，宿主用读取时的 revision 校验，并发冲突时重读重试，锚点被改掉时返回 `MEMORY_ANCHOR`。
+- `search`：`query` 子串加 `tag`、`scope`、`type`、`layer` 过滤，至少一个条件。
+- `discard`：把 on-file 记忆标为 `invalid`；常驻文件不能用 discard，改规则用 update；重复丢弃直接返回已丢弃，不再重写文件。
+- 工具输出是紧凑文本：`read` 输出作用域、文件名、标题、描述、标签、正文和可选关系名，不输出 revision、内部路径或重复字段。
 
 ## 10. 重新整合旧记忆的步骤
 
@@ -140,7 +140,7 @@ source: manual
 5. 去重合并：同一主题合并成一个文件；冲突以新信息为准，旧记忆用 `supersedes` 或 `status: invalid`；旧 `[[name]]` 改为新 name。
 6. 每个记忆至少 1 个标签，优先复用已有标签；相关记忆之间加 `[[name]]`；没有邻居的孤立记忆补标签、链接或合并。
 7. 写入新文件；`MEMORY.md` 由插件启动时重建，不要手写。工具可用时优先用 `memory` 工具。
-8. 验收：插件加载后调用 `audit`，两个作用域均无 error；`list` 覆盖全部激活记忆；新会话注入的常驻规则与索引符合预期；确认旧数据备份仍在。
+8. 验收：插件加载后在整理面板运行结构检查（或调用 `GET /memory/audit`），两个作用域均无 error；`list` 覆盖全部激活记忆；新会话注入的常驻规则与索引符合预期；确认旧数据备份仍在。
 
 旧类型对应：
 

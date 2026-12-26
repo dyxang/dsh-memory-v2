@@ -1,6 +1,6 @@
 /**
- * The `memory` tool: the validated write path and the read/search/audit view of
- * both memory scopes visible to one agent.
+ * The `memory` tool: the validated write path and the compact read/search view
+ * of both memory scopes visible to one agent.
  *
  * Failure contract: every failure is a returned `{ ok: false, action, error }`
  * value, never a throw. Argument and business errors are silent; unexpected
@@ -19,14 +19,12 @@ import {
 import { isAlwaysOnFile, isSafeMemoryFile } from '../src/paths.js'
 import {
   isSlug,
-  parseLinks,
   renderMemoryFile,
   rulesFromBody,
   today,
   validateMemoryMeta,
 } from '../src/format.js'
 import { buildGraph, neighborsFor } from '../src/graph.js'
-import { auditMemory } from '../src/audit.js'
 import {
   alwaysOnBudgetUsage,
   budgetSummary,
@@ -34,16 +32,15 @@ import {
   memoryError,
   withEntry,
 } from './budget.js'
-import { resolveWorkingDirectory, workingDirectoryService, headerCwd } from './cwd.js'
 
-const ACTION_DESCRIPTION = 'Manage persistent file-based memory. One memory is one Markdown file with YAML frontmatter (name, title, description, type, scope, layer, tags, status, created, updated). Scope `user` is shared across every workspace; scope `project` belongs to this workspace. Layer `always-on` is injected as text every turn and lives in that scope\'s always-on.md (one rule per line); `on-file` memories inject only an index pointer and their body is read on demand. The MEMORY.md index is maintained by the host, never write it yourself. Actions: list (entries by scope), read (body, revision, links, backlinks, same-tag neighbors), add (create an on-file memory, or append rules to always-on.md when layer is always-on), update (replace one exact body fragment old_string -> new_string and/or change title/description/tags), search (substring query plus tag/scope/type/layer filters), discard (mark an on-file memory invalid; always-on rules must be edited instead), audit (read-only structural report). Writes over budget are rejected; merge or discard before adding more. You may discard memories but never delete them; deletion happens only in the settings UI. Pass scope when a bare file name exists in both scopes (always-on.md does).'
+const ACTION_DESCRIPTION = 'Persistent memory across sessions. `user` scope applies in every workspace; `project` scope applies here. `always-on` memories are short rules injected every turn; `on-file` memories show a description and are read on demand. Actions: list, read, add, update, search, discard. Update replaces one exact body fragment with old_string/new_string or changes title, description, or tags. Add supersedes an older memory when given. Discard hides a memory without deleting it. Copy an existing memory instead of duplicating facts, and merge before the memory budget fills.'
 
 const PARAMETERS = {
   type: 'object',
   properties: {
     action: {
       type: 'string',
-      enum: ['list', 'read', 'add', 'update', 'search', 'discard', 'audit'],
+      enum: ['list', 'read', 'add', 'update', 'search', 'discard'],
       description: 'The memory operation to run.',
     },
     file: {
@@ -53,18 +50,17 @@ const PARAMETERS = {
     title: { type: 'string', description: 'Short human title; required by add, may be changed by update.' },
     description: { type: 'string', description: 'One-line summary used in the index and for recall; required by add, may be changed by update.' },
     type: { type: 'string', enum: ['semantic', 'episodic', 'procedural'], description: 'Cognitive type. Required by add; cannot be changed by update.' },
-    scope: { type: 'string', enum: ['user', 'project'], description: 'Memory scope. Required by add; optional selector for read/update/search/discard/list/audit.' },
+    scope: { type: 'string', enum: ['user', 'project'], description: 'Memory scope. Required by add; optional selector for read/update/search/discard/list.' },
     layer: { type: 'string', enum: ['always-on', 'on-file'], description: 'Injection layer. Required by add; for always-on, body lines are appended to that scope\'s always-on.md.' },
     tags: { type: 'array', items: { type: 'string' }, description: 'Lowercase kebab-case tags, at least one, unique. Required by add; may be changed by update.' },
     body: { type: 'string', description: 'Complete Markdown body (without frontmatter). Required by add; for always-on it is one rule per line.' },
     supersedes: { type: 'string', description: 'Name of an older memory this one replaces; the old memory is marked invalid after a successful add.' },
     old_string: { type: 'string', description: 'Exact text to replace in the body for update; must match exactly once.' },
     new_string: { type: 'string', description: 'Replacement text for old_string; may be empty. Required with old_string.' },
-    expected_revision: { type: 'string', description: 'Revision returned by read; update and discard refuse a stale file instead of overwriting newer content.' },
     query: { type: 'string', description: 'Case-insensitive substring for search over file name, title, description, tags and body.' },
     tag: { type: 'string', description: 'Exact tag filter for search (and list).' },
     status: { type: 'string', enum: ['active', 'invalid', 'all'], description: 'Status filter for list; defaults to active.' },
-    expand: { type: 'integer', description: 'Set to 1 in search to include one-hop neighbor pointers for each result.' },
+    related: { type: 'boolean', description: 'For read, include direct links, backlinks, and memories sharing a tag.' },
   },
   required: ['action'],
   additionalProperties: false,
@@ -72,10 +68,10 @@ const PARAMETERS = {
 
 /**
  * Build the memory tool definition.
- * @param {{registry: import('./context.js').MemoryContextRegistry, config: Record<string, unknown>, logger?: {warn: (message: string) => void}, workingDirectory?: object, getWorkingDirectory?: () => object | undefined}} options
+ * @param {{registry: import('./context.js').MemoryContextRegistry, config: Record<string, unknown>, logger?: {warn: (message: string) => void}}} options
  * @returns {object}
  */
-export function createMemoryTool({ registry, config, logger, workingDirectory, getWorkingDirectory }) {
+export function createMemoryTool({ registry, config, logger }) {
   return {
     name: 'memory',
     description: ACTION_DESCRIPTION,
@@ -105,7 +101,6 @@ export function createMemoryTool({ registry, config, logger, workingDirectory, g
           case 'update': return await actionUpdate({ memory, args, limits, registry })
           case 'search': return await actionSearch({ memory, args })
           case 'discard': return await actionDiscard({ memory, args, registry })
-          case 'audit': return await actionAudit({ memory, args, limits, registry, exec, workingDirectory, getWorkingDirectory })
           default: return { ok: false, action, error: `unknown action: ${action}` }
         }
       } catch (error) {
@@ -113,12 +108,13 @@ export function createMemoryTool({ registry, config, logger, workingDirectory, g
         const message = error instanceof Error ? error.message : String(error)
         if (code === undefined || !code.startsWith('MEMORY_')) {
           logger?.warn?.(`dsh-memory: memory tool ${action} failed: ${message}`)
+          return { ok: false, action, error: 'the memory operation failed unexpectedly; details are in the host log' }
         }
         return {
           ok: false,
           action,
           error: message,
-          ...(code === undefined ? {} : { code }),
+          code,
           ...(typeof error?.rolledBack === 'boolean' ? { rolledBack: error.rolledBack } : {}),
           ...(typeof error?.rollbackError === 'string' ? { rollbackError: error.rollbackError } : {}),
           ...(Array.isArray(error?.remaining) && error.remaining.length > 0 ? { remaining: error.remaining } : {}),
@@ -159,13 +155,11 @@ async function actionList({ memory, args }) {
         tags: Array.isArray(meta.tags) ? meta.tags : [],
         status: meta.status ?? null,
         valid: entry.valid !== false,
-        revision: entry.revision,
         updated: meta.updated ?? null,
-        links: parseLinks(entry.body ?? '').length,
       })
     }
   }
-  return { ok: true, action: 'list', scope: scope ?? 'all', entries }
+  return { ok: true, action: 'list', scope: scope ?? 'all', status, entries }
 }
 
 async function actionRead({ memory, args }) {
@@ -173,31 +167,31 @@ async function actionRead({ memory, args }) {
   const scope = optionalScope(args.scope)
   const found = await findEntry(memory, file, scope)
   const { entry } = found
-  const entriesByScope = await entriesFor(memory)
-  const graph = buildGraph({ userEntries: entriesByScope.user, projectEntries: entriesByScope.project })
-  const node = graph.nodes?.find((candidate) => candidate.scope === found.scope && candidate.file === file)
-  const empty = { outLinks: [], backlinks: [], sameTag: [], totals: {} }
-  const neighbors = node === undefined ? empty : (neighborsFor(graph, node.id) ?? empty)
-  return {
+  const meta = entry.meta ?? {}
+  const result = {
     ok: true,
     action: 'read',
     file,
     scope: found.scope,
-    content: entry.content,
-    meta: entry.meta,
-    body: entry.body,
-    revision: entry.revision,
-    valid: entry.valid !== false,
-    errors: entry.errors ?? [],
-    links: neighbors.outLinks ?? [],
-    backlinks: neighbors.backlinks ?? [],
-    neighbors: {
-      outLinks: neighbors.outLinks ?? [],
-      backlinks: neighbors.backlinks ?? [],
-      sameTag: neighbors.sameTag ?? [],
-      totals: neighbors.totals ?? {},
-    },
+    title: meta.title ?? null,
+    description: meta.description ?? null,
+    tags: Array.isArray(meta.tags) ? meta.tags : [],
+    body: entry.body ?? '',
   }
+  if (args.related === true) {
+    const entriesByScope = await entriesFor(memory)
+    const graph = buildGraph({ userEntries: entriesByScope.user, projectEntries: entriesByScope.project })
+    const node = graph.nodes?.find((candidate) => candidate.scope === found.scope && candidate.file === file)
+    const neighbors = node === undefined ? { outLinks: [], backlinks: [], sameTag: [] } : (neighborsFor(graph, node.id) ?? {})
+    const names = (items) => (Array.isArray(items) ? items : [])
+      .map((item) => ({ file: item.file, scope: item.scope, name: item.name, title: item.title }))
+    result.related = {
+      links: names(neighbors.outLinks),
+      backlinks: names(neighbors.backlinks),
+      sameTag: names(neighbors.sameTag),
+    }
+  }
+  return result
 }
 
 async function actionAdd({ memory, args, limits, sessionId, registry }) {
@@ -408,7 +402,11 @@ async function actionAdd({ memory, args, limits, sessionId, registry }) {
   }, warnings)
 }
 
-async function actionUpdate({ memory, args, limits, registry }) {
+async function actionUpdate(options) {
+  return retryStale(() => actionUpdateOnce(options))
+}
+
+async function actionUpdateOnce({ memory, args, limits, registry }) {
   const file = memoryFileName(args.file)
   const scope = optionalScope(args.scope)
   const found = await findEntry(memory, file, scope)
@@ -421,10 +419,6 @@ async function actionUpdate({ memory, args, limits, registry }) {
   }
   if (args.layer !== undefined && args.layer !== entry.meta?.layer) {
     throw argument('update cannot change layer; add a new memory in the other layer and discard the old one instead')
-  }
-  const expected = expectedRevisionFrom(args)
-  if (expected !== undefined && expected !== entry.revision) {
-    throw memoryError('MEMORY_STALE', `memory ${file} has changed since revision ${expected}; read it again before updating`)
   }
   let nextBody
   if (args.old_string !== undefined) {
@@ -486,7 +480,7 @@ async function actionUpdate({ memory, args, limits, registry }) {
   if (title !== undefined) patch.title = title
   if (description !== undefined) patch.description = description
   if (tags !== undefined) patch.tags = tags
-  if (expected !== undefined) patch.expectedRevision = expected
+  patch.expectedRevision = entry.revision
   const updated = await found.store.updateFile(file, patch)
   const warnings = await reconcileStores(memory, registry)
   return withWarnings({
@@ -511,11 +505,7 @@ async function actionSearch({ memory, args }) {
   if (query.length === 0 && tag === undefined && scope === undefined && type === undefined && layer === undefined) {
     throw argument('search needs at least one condition: query, tag, scope, type or layer')
   }
-  const expand = args.expand === 1 || args.expand === true || args.expand === '1'
   const entriesByScope = await entriesFor(memory)
-  const graph = expand
-    ? buildGraph({ userEntries: entriesByScope.user, projectEntries: entriesByScope.project })
-    : undefined
   const results = []
   for (const target of targetsFor(memory)) {
     if (scope !== undefined && target.scope !== scope) continue
@@ -537,35 +527,23 @@ async function actionSearch({ memory, args }) {
         ].filter((part) => typeof part === 'string').join('\n').toLowerCase()
         if (!haystack.includes(query)) continue
       }
-      const result = {
+      results.push({
         scope: target.scope,
         file: entry.file,
         name: meta.name ?? null,
-        title: meta.title ?? null,
         description: meta.description ?? null,
-        type: meta.type ?? null,
-        layer: meta.layer ?? null,
         tags,
-        status: meta.status ?? null,
-        revision: entry.revision,
-      }
-      if (expand && graph !== undefined) {
-        const node = graph.nodes?.find((candidate) => candidate.scope === target.scope && candidate.file === entry.file)
-        const neighbors = node === undefined ? undefined : neighborsFor(graph, node.id)
-        result.neighbors = {
-          outLinks: neighbors?.outLinks ?? [],
-          backlinks: neighbors?.backlinks ?? [],
-          sameTag: neighbors?.sameTag ?? [],
-          totals: neighbors?.totals ?? {},
-        }
-      }
-      results.push(result)
+      })
     }
   }
   return { ok: true, action: 'search', count: results.length, results }
 }
 
-async function actionDiscard({ memory, args, registry }) {
+async function actionDiscard(options) {
+  return retryStale(() => actionDiscardOnce(options))
+}
+
+async function actionDiscardOnce({ memory, args, registry }) {
   const file = memoryFileName(args.file)
   if (isAlwaysOnFile(file)) {
     throw argument('always-on rules cannot be discarded; edit the rule lines with update or delete them in the settings UI')
@@ -575,11 +553,19 @@ async function actionDiscard({ memory, args, registry }) {
   if (found.entry.meta?.layer === 'always-on') {
     throw argument('always-on rules cannot be discarded; edit the rule lines with update or delete them in the settings UI')
   }
-  const expected = expectedRevisionFrom(args)
-  if (expected !== undefined && expected !== found.entry.revision) {
-    throw memoryError('MEMORY_STALE', `memory ${file} has changed since revision ${expected}; read it again before discarding`)
+  if (found.entry.meta?.status === 'invalid') {
+    return {
+      ok: true,
+      action: 'discard',
+      file,
+      scope: found.scope,
+      revision: found.entry.revision,
+      status: 'invalid',
+      entry: found.entry,
+      alreadyInvalid: true,
+    }
   }
-  const updated = await found.store.setStatus(file, 'invalid', expected)
+  const updated = await found.store.setStatus(file, 'invalid', found.entry.revision)
   const warnings = await reconcileStores(memory, registry)
   return withWarnings({
     ok: true,
@@ -592,63 +578,99 @@ async function actionDiscard({ memory, args, registry }) {
   }, warnings)
 }
 
-async function actionAudit({ memory, args, limits, registry, exec, workingDirectory, getWorkingDirectory }) {
-  const scope = optionalScope(args.scope)
-  const roots = []
-  for (const target of targetsFor(memory)) {
-    if (scope !== undefined && target.scope !== scope) continue
-    const [entries, indexText, usage] = await Promise.all([
-      target.store.listEntries({ includeInvalid: true }),
-      target.store.readIndex().catch(() => ''),
-      target.store.usage(),
-    ])
-    roots.push({
-      scope: target.scope,
-      rootDir: target.rootDir,
-      ...(target.scope === 'project' ? { workspacePath: memory.cwd } : {}),
-      entries,
-      indexText: typeof indexText === 'string' ? indexText : '',
-      usage,
-    })
-  }
-  const workspacePaths = new Set()
-  if (typeof memory.cwd === 'string' && memory.cwd.length > 0) workspacePaths.add(memory.cwd)
-  const workingDirectorySvc = workingDirectoryService({ workingDirectory, getWorkingDirectory })
-  if (exec?.agent !== undefined && exec?.agent !== null && (workingDirectorySvc !== undefined || headerCwd(exec.agent) !== undefined)) {
-    const liveCwd = await resolveWorkingDirectory(exec.agent, exec.signal, { workingDirectory, getWorkingDirectory })
-    if (typeof liveCwd === 'string' && liveCwd.length > 0) {
-      workspacePaths.add(liveCwd)
-      if (typeof registry.noteWorkingDirectory === 'function') registry.noteWorkingDirectory(memory.sessionId, liveCwd)
-    }
-  }
-  for (const path of registry.knownWorkingPaths?.() ?? []) {
-    if (typeof path === 'string' && path.length > 0) workspacePaths.add(path)
-  }
-  for (const { context } of registry.listContexts()) {
-    if (typeof context.cwd === 'string' && context.cwd.length > 0) workspacePaths.add(context.cwd)
-  }
-  const audit = auditMemory({
-    roots,
-    limits,
-    cwd: memory.cwd,
-    workspacePaths: [...workspacePaths],
-  })
-  return {
-    ok: true,
-    action: 'audit',
-    scope: scope ?? 'all',
-    issues: audit.issues ?? [],
-    counts: audit.counts ?? { errors: 0, warnings: 0 },
-  }
-}
 
 /* ------------------------------------------------------------------ helpers */
 
-function renderResult(value) {
-  if (value !== null && typeof value === 'object' && value.ok === false) {
-    return `memory ${value.action ?? ''} failed: ${value.error ?? 'unknown error'}`.replace(/\s+/g, ' ').trim()
+/** A concurrent edit invalidates our private revision; redo from a fresh read. */
+async function retryStale(task, attempts = 4) {
+  let last
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      return await task()
+    } catch (error) {
+      if (error?.code !== 'MEMORY_STALE') throw error
+      last = error
+    }
   }
-  return JSON.stringify(value)
+  throw last
+}
+
+function renderResult(value) {
+  const action = typeof value?.action === 'string' ? value.action : ''
+  if (value === null || typeof value !== 'object' || value.ok === false) {
+    const message = typeof value?.error === 'string' && value.error.length > 0 ? value.error : 'the operation failed'
+    return `memory ${action} failed: ${message}`
+  }
+  switch (action) {
+    case 'read': {
+      const scope = value.scope === 'user' ? '[user] ' : ''
+      const file = typeof value.file === 'string' ? value.file : ''
+      const lines = [`${scope}${file}`]
+      if (typeof value.title === 'string' && value.title.length > 0) lines.push(value.title)
+      if (typeof value.description === 'string' && value.description.length > 0) lines.push(value.description)
+      if (Array.isArray(value.tags) && value.tags.length > 0) lines.push('tags: ' + value.tags.join(', '))
+      lines.push('', String(value.body ?? ''))
+      if (value.related && typeof value.related === 'object') {
+        for (const [label, key] of [['links', 'links'], ['backlinks', 'backlinks'], ['same tag', 'sameTag']]) {
+          const names = (Array.isArray(value.related[key]) ? value.related[key] : [])
+            .map((item) => entryReference(item))
+            .filter(Boolean)
+          if (names.length > 0) lines.push('', `${label}: ${names.join(', ')}`)
+        }
+      }
+      return lines.join('\n')
+    }
+    case 'list': {
+      const entries = Array.isArray(value.entries) ? value.entries : []
+      if (entries.length === 0) return 'no memories found'
+      return entries.map((entry) => entryLine(entry, false, value.status !== 'active')).join('\n')
+    }
+    case 'search': {
+      const results = Array.isArray(value.results) ? value.results : []
+      if (results.length === 0) return 'no memories found'
+      return results.map((entry) => entryLine(entry, false, false)).join('\n')
+    }
+    case 'add':
+    case 'update': {
+      const verb = action === 'add' ? 'added' : 'updated'
+      const line = `${verb} ${entryLine(value, true)}`
+      const superseded = value.superseded && typeof value.superseded === 'object'
+        ? `; marked ${entryReference(value.superseded)} invalid`
+        : ''
+      return line + superseded
+    }
+    case 'discard': {
+      const verb = value.alreadyInvalid === true ? 'already discarded' : 'discarded'
+      return `${verb} ${entryLine(value, true)}`
+    }
+    default:
+      return typeof value.summary === 'string' ? value.summary : `${action || 'memory'} completed`
+  }
+}
+
+function entryReference(entry) {
+  if (entry === null || typeof entry !== 'object') return ''
+  const name = typeof entry.name === 'string' && entry.name.length > 0
+    ? entry.name
+    : (typeof entry.file === 'string' ? entry.file.replace(/\.md$/i, '') : '')
+  if (!name) return ''
+  return entry.scope === 'user' ? `[user] ${name}` : name
+}
+
+function entryLine(entry, includeFile, showStatus) {
+  const scope = entry?.scope === 'user' ? '[user] ' : ''
+  const file = typeof entry?.file === 'string' ? entry.file : ''
+  const name = typeof entry?.name === 'string' && entry.name.length > 0
+    ? entry.name
+    : file.replace(/\.md$/i, '')
+  const identity = includeFile ? file : name
+  const head = identity ? `${scope}${identity}` : scope.trim()
+  const title = includeFile && typeof entry?.title === 'string' && entry.title.length > 0 ? ` — ${entry.title}` : ''
+  const description = typeof entry?.description === 'string' && entry.description.length > 0 ? entry.description : ''
+  const tags = Array.isArray(entry?.tags) && entry.tags.length > 0 ? entry.tags.map((tag) => `#${tag}`).join(' ') : ''
+  const details = [description, tags].filter(Boolean).join(' ')
+  const status = showStatus && entry?.status === 'invalid' ? ' (invalid)' : ''
+  return [head + title, details].filter(Boolean).join(' — ') + status
 }
 
 function argument(message) {
@@ -726,13 +748,6 @@ function requiredTags(value) {
   return tags
 }
 
-function expectedRevisionFrom(args) {
-  const value = args.expected_revision ?? args.expectedRevision
-  if (value === undefined || value === null) return undefined
-  if (typeof value !== 'string') throw argument('expected_revision must be a string')
-  const trimmed = value.trim()
-  return trimmed.length === 0 ? undefined : trimmed
-}
 
 function memoryFileName(value) {
   if (typeof value !== 'string' || value.trim().length === 0) throw argument('file is required')

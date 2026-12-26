@@ -12,9 +12,8 @@ import {
   resolveStorageRoot,
   resolveUserMemoryRoot,
 } from '../src/paths.js'
-import { formatPromptView } from '../src/layers.js'
+import { formatAgentPromptView } from '../src/agent-view.js'
 import { limitsFor } from '../src/constants.js'
-import { nonEmptyLines } from '../src/format.js'
 import { workingDirectoryService } from './cwd.js'
 
 /** How long a cached prompt view may be served before a background refresh. */
@@ -116,10 +115,10 @@ export class AgentMemoryContext {
     const [project, user] = await Promise.all([
       this.sourceFor(this.projectStore),
       this.userStore === undefined
-        ? Promise.resolve({ alwaysOnRules: [], indexLines: [] })
+        ? Promise.resolve({ alwaysOnRules: [], entries: [] })
         : this.sourceFor(this.userStore),
     ])
-    return formatPromptView({
+    return formatAgentPromptView({
       user,
       project,
       limits,
@@ -130,16 +129,16 @@ export class AgentMemoryContext {
 
   /**
    * @param {MemoryStore} store
-   * @returns {Promise<{alwaysOnRules: string[], indexLines: string[]}>}
+   * @returns {Promise<{alwaysOnRules: string[], entries: Array<object>}>}
    */
   async sourceFor(store) {
-    const [rules, indexText] = await Promise.all([
+    const [rules, entries] = await Promise.all([
       store.alwaysOnRules().catch(() => []),
-      store.readIndex().catch(() => ''),
+      store.listEntries().catch(() => []),
     ])
     return {
       alwaysOnRules: Array.isArray(rules) ? rules : [],
-      indexLines: nonEmptyLines(typeof indexText === 'string' ? indexText : '').map((line) => line.trim()),
+      entries: Array.isArray(entries) ? entries : [],
     }
   }
 }

@@ -80,7 +80,7 @@ export function apply(ctx, configInput) {
     }
 
     scope.effect(
-      () => scope.tools.register(createMemoryTool({ registry, config, logger, getWorkingDirectory })),
+      () => scope.tools.register(createMemoryTool({ registry, config, logger })),
       'dsh-memory: memory tool',
     )
     installMemoryWritePermission({ ctx: scope, registry, config, logger, getWorkingDirectory })
@@ -104,11 +104,7 @@ export function apply(ctx, configInput) {
           text: () => {
             const memory = registry.get(sessionId)
             if (memory === undefined) return ''
-            return buildMemoryContent({
-              userRoot: registry.userRootDir,
-              projectRoot: memory.rootDir,
-              limits: limitsFor(config),
-            })
+            return buildMemoryContent()
           },
         })
         agentScope.systemPrompt.context({

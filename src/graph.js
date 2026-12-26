@@ -256,3 +256,47 @@ export function danglingLinks(graph, entries) {
   }
   return out;
 }
+
+/**
+ * Graph view for the settings page: one hub per tag instead of an all-pairs
+ * clique. The semantic graph above stays unchanged for tool neighbor lookup.
+ */
+export function buildGraphView({ userEntries = [], projectEntries = [] } = {}) {
+  const graph = buildGraph({ userEntries, projectEntries });
+  const memories = graph.nodes.map(node => ({ ...node, kind: 'memory' }));
+  const tagCounts = new Map();
+  for (const node of memories) {
+    for (const tag of new Set(Array.isArray(node.tags) ? node.tags : [])) {
+      if (typeof tag !== 'string' || tag.length === 0) continue;
+      tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
+    }
+  }
+  // A tag carried by one memory is not a shared relationship: drawing a
+  // one-legged hub for it would make every isolated memory look connected.
+  const tags = new Map();
+  for (const [tag, count] of tagCounts) {
+    if (count < 2) continue;
+    tags.set(tag, { id: `tag:${tag}`, kind: 'tag', label: tag, count });
+  }
+  const edges = graph.edges.filter(edge => edge.kind !== 'tag').map(edge => ({ ...edge }));
+  for (const node of memories) {
+    for (const tag of new Set(Array.isArray(node.tags) ? node.tags : [])) {
+      if (!tags.has(tag)) continue;
+      edges.push({ source: node.id, target: tags.get(tag).id, kind: 'tag' });
+    }
+  }
+  edges.sort(
+    (a, b) =>
+      compareStrings(a.source, b.source) ||
+      compareStrings(a.target, b.target) ||
+      compareStrings(a.kind, b.kind),
+  );
+  const degree = new Map();
+  for (const edge of edges) {
+    degree.set(edge.source, (degree.get(edge.source) ?? 0) + 1);
+    degree.set(edge.target, (degree.get(edge.target) ?? 0) + 1);
+  }
+  const nodes = [...memories, ...[...tags.values()].sort((a, b) => compareStrings(a.label, b.label))];
+  const isolated = memories.filter(node => !degree.has(node.id)).map(node => node.id);
+  return { nodes, edges, isolated };
+}

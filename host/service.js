@@ -12,13 +12,14 @@ import { basename } from 'node:path'
 import { limitsFor } from '../src/constants.js'
 import { resolveProjectMemoryRoot } from '../src/paths.js'
 import { MemoryStore } from '../src/store.js'
-import { buildGraph, neighborsFor } from '../src/graph.js'
+import { buildGraph, buildGraphView, neighborsFor } from '../src/graph.js'
 import { auditMemory } from '../src/audit.js'
 import { buildMaintenancePrompt, parseMaintenanceResponse } from '../src/prompt.js'
 import { applyProposal } from '../src/maintenance.js'
 import { isAlwaysOnFile, isSafeMemoryFile } from '../src/paths.js'
 import { ALWAYS_ON_FILE } from '../src/constants.js'
 import { memoryError } from './budget.js'
+import { MaintenanceModelSettings } from './model-settings.js'
 
 const PLAN_TTL_MS = 60 * 60 * 1000
 const MAX_PLANS = 20
@@ -37,6 +38,13 @@ export class MemoryService {
     /** @type {Map<string, {planId: string, root: string, proposals: Array<object>, createdAt: number}>} */
     this.plans = new Map()
     this.planSeq = 0
+    this.modelSettings = new MaintenanceModelSettings({
+      storageRoot: registry.storageRoot,
+      config,
+      getLlm: () => this.llm,
+      getDefaultModel: () => this.agentDefaultModel,
+      logger,
+    })
   }
 
   /**
@@ -359,7 +367,7 @@ export class MemoryService {
     return this._guard('graph', async () => {
       const desc = await this._prepared(rootKey)
       const entriesByScope = await this._entriesFor(desc)
-      const graph = buildGraph({ userEntries: entriesByScope.user, projectEntries: entriesByScope.project })
+      const graph = buildGraphView({ userEntries: entriesByScope.user, projectEntries: entriesByScope.project })
       return { ok: true, root: desc.key, scope: desc.scope, graph }
     })
   }
@@ -373,6 +381,34 @@ export class MemoryService {
   }
 
   /* ------------------------------------------------------------- maintenance */
+
+  async maintenanceModel() {
+    return this._guard('maintenance model', async () => ({
+      ok: true,
+      ...(await this.modelSettings.describe()),
+    }))
+  }
+
+  async setMaintenanceModel(input) {
+    return this._guard('maintenance model', async () => ({
+      ok: true,
+      ...(await this.modelSettings.save(input)),
+    }))
+  }
+
+  async clearMaintenanceModel() {
+    return this._guard('maintenance model', async () => ({
+      ok: true,
+      ...(await this.modelSettings.clear()),
+    }))
+  }
+
+  async discoverModels(query) {
+    return this._guard('maintenance model discovery', async () => ({
+      ok: true,
+      ...(await this.modelSettings.discover(query)),
+    }))
+  }
 
   async planMaintenance(rootKey) {
     return this._guard('maintenance plan', async () => {
@@ -388,12 +424,22 @@ export class MemoryService {
         }
       }
       const prompt = buildMaintenancePrompt({ memories, audit, limits })
+      const revisions = new Map(memories.map((entry) => [
+        `${entry.scope}:${entry.file}`,
+        typeof entry.revision === 'string' ? entry.revision : '',
+      ]))
       let proposals = []
       let modelError
       try {
         const text = await this._requestModel(prompt)
         const parsed = parseMaintenanceResponse(text)
-        proposals = Array.isArray(parsed.proposals) ? parsed.proposals : []
+        proposals = (Array.isArray(parsed.proposals) ? parsed.proposals : []).map((proposal) => ({
+          ...proposal,
+          targets: (Array.isArray(proposal.targets) ? proposal.targets : []).map((target) => ({
+            ...target,
+            revision: revisions.get(`${target.scope}:${target.file}`) ?? '',
+          })),
+        }))
         const parseErrors = Array.isArray(parsed.errors) ? parsed.errors : []
         if (parseErrors.length > 0) {
           modelError = parseErrors.map((error) => (typeof error === 'string' ? error : String(error?.message ?? JSON.stringify(error)))).join('; ')
@@ -409,12 +455,18 @@ export class MemoryService {
         proposals,
         createdAt: Date.now(),
       })
+      // The revision snapshot stays inside the plan; the browser only needs the
+      // target identity and never sees the internal token.
+      const publicProposals = proposals.map((proposal) => ({
+        ...proposal,
+        targets: (Array.isArray(proposal.targets) ? proposal.targets : []).map(({ revision, ...target }) => target),
+      }))
       return {
         ok: true,
         root: desc.key,
         planId,
         audit,
-        proposals,
+        proposals: publicProposals,
         ...(modelError === undefined ? {} : { modelError }),
       }
     })
@@ -751,25 +803,11 @@ export class MemoryService {
     if (llm === undefined || llm === null || typeof llm.stream !== 'function') {
       throw memoryError('MEMORY_MODEL_UNAVAILABLE', 'the llm service is not available')
     }
-    let selection
-    try {
-      selection = typeof this.agentDefaultModel?.currentSelection === 'function'
-        ? this.agentDefaultModel.currentSelection()
-        : undefined
-    } catch {
-      selection = undefined
-    }
-    const provider = typeof selection?.provider === 'string' && selection.provider.length > 0 ? selection.provider : undefined
-    const configuredModel = typeof this.config.maintenanceModel === 'string' ? this.config.maintenanceModel.trim() : ''
-    const model = configuredModel.length > 0
-      ? configuredModel
-      : (typeof selection?.model === 'string' && selection.model.length > 0 ? selection.model : undefined)
-    if (provider === undefined || model === undefined) {
-      throw memoryError('MEMORY_MODEL_UNAVAILABLE', 'no provider/model route is available; configure a default model or maintenanceModel')
-    }
+    const route = await this.modelSettings.resolveRoute()
     const options = {
-      provider,
-      model,
+      provider: route.provider,
+      model: route.model,
+      ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
       system: prompt.system,
       messages: [{
         role: 'user',

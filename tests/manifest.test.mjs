@@ -63,7 +63,9 @@ const EXPECTED_CONFIG = {
   injectRules: true,
   injectIndex: true,
   allowMemoryWrites: true,
+  maintenanceProvider: '',
   maintenanceModel: '',
+  maintenanceReasoningEffort: '',
   alwaysOnUserLines: 40,
   alwaysOnUserChars: 4000,
   alwaysOnProjectLines: 20,
@@ -88,6 +90,8 @@ const ROUTES = [
   '/memory/trash/empty',
   '/memory/graph',
   '/memory/audit',
+  '/memory/maintenance/model',
+  '/memory/models',
   '/memory/maintenance/plan',
   '/memory/maintenance/apply',
 ];
@@ -192,6 +196,14 @@ test('client.js registers the module, dictionaries, settings section, icon, and 
   assert.ok(source.includes('bodyLines'));
   assert.ok(source.includes('--dsw-alias-'));
   assert.ok(!/#[0-9a-fA-F]{6}\b/.test(source), 'client must not hardcode hex colours');
+  assert.ok(source.includes('function MaintenanceModelCard('), 'maintenance model picker must exist');
+  assert.ok(source.includes('function routeLabel('), 'route label helper must exist');
+  assert.ok(source.includes('h(MaintenanceModelCard, { key: \'model-card\', tr })'), 'maintenance tab must mount the model picker');
+  assert.ok(source.includes('function computeGraphPositions('), 'documents deterministic graph layout');
+  assert.ok(source.includes('const GRAPH_CELL ='), 'graph layout must use a spatial grid');
+  assert.ok(!source.includes('if (view.k < 0.68 && !focusSet)'), 'low-zoom labels must not disappear');
+  assert.ok(!source.includes('function onWheel('), 'only the native wheel listener remains');
+  assert.ok(!source.includes('target.revision'), 'the UI must not render internal revisions');
   for (const route of ROUTES) {
     assert.ok(source.includes(`'${route}`), `client must call ${route}`);
   }
@@ -269,6 +281,12 @@ test('client factory loads with a stub React and registers the expected slots an
   assert.ok(dictionaries.zh['entry.label']);
   assert.ok(dictionaries.en['list.usage.mergedIndex']);
   assert.ok(dictionaries.zh['list.usage.mergedIndex']);
+  assert.ok(dictionaries.en['maint.model.deploymentError']);
+  assert.ok(dictionaries.zh['maint.model.deploymentError']);
+  assert.ok(dictionaries.en['maint.model.deploymentError'].includes('{error}'));
+  assert.ok(dictionaries.zh['maint.model.deploymentError'].includes('{error}'));
+  assert.ok(dictionaries.en['maint.model.source.preference-default']);
+  assert.ok(dictionaries.zh['maint.model.source.preference-default']);
   assert.ok(dictionaries.en['list.usage.index'].startsWith('Root index'));
   assert.ok(dictionaries.zh['list.usage.index'].startsWith('当前根索引'));
   const section = registrations.find((item) => item.options.name === 'settings.section');
@@ -358,4 +376,19 @@ test('client fixes cover trash reload, low-risk default selection, and merged in
   assert.ok(source.includes("'list.usage.mergedIndex'"));
   assert.ok(source.includes("'list.usage.index': 'Root index:"));
   assert.ok(source.includes("'list.usage.index': '当前根索引："));
+});
+
+test('maintenance model card handles partial discovery failure and resets dependent choices', () => {
+  const source = readText('client.js');
+  assert.ok(source.includes('Promise.allSettled([getJson(API.maintenanceModel), getJson(API.models)])'));
+  const providerStart = source.indexOf('const changeProvider =');
+  const modelStart = source.indexOf('const changeModel =', providerStart);
+  const canSaveStart = source.indexOf('const canSave =', modelStart);
+  assert.ok(providerStart >= 0 && modelStart > providerStart && canSaveStart > modelStart);
+  const providerBody = source.slice(providerStart, modelStart);
+  assert.ok(providerBody.includes("setModel('')"));
+  assert.ok(providerBody.includes("setEffort('')"));
+  const modelBody = source.slice(modelStart, canSaveStart);
+  assert.ok(modelBody.includes("setEffort('')"));
+  assert.ok(source.includes('function routeLabel('));
 });

@@ -88,6 +88,48 @@ function addArgs(overrides = {}) {
   }
 }
 
+function fakeModelLlm() {
+  const models = {
+    'provider-a': [
+      {
+        id: 'model-a',
+        name: 'Model A',
+        reasoning: {
+          efforts: [
+            { id: 'low', name: 'Low' },
+            { id: 'high', name: 'High' },
+          ],
+          defaultEffort: 'low',
+        },
+      },
+      { id: 'default-model', name: 'Default Model' },
+    ],
+    'provider-b': [
+      { id: 'model-b', name: 'Model B', reasoning: { efforts: [{ id: 'high', name: 'High' }] } },
+    ],
+  }
+  const llm = {
+    calls: [],
+    proposals: [],
+    listProviders: () => [
+      { id: 'provider-a', name: 'Provider A' },
+      { id: 'provider-b', name: 'Provider B' },
+    ],
+    listModels: async (provider) => models[provider] ?? [],
+    resolveModelInfo: async (provider, model) => {
+      const found = (models[provider] ?? []).find((item) => item.id === model)
+      if (found === undefined) throw new Error('unknown model')
+      return found
+    },
+    async *stream(options) {
+      llm.calls.push(options)
+      yield { type: 'text-delta', text: JSON.stringify({ proposals: llm.proposals }) }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  return llm
+}
+
 /* ------------------------------------------------------------------ tool */
 
 test('memory tool: add, list, read, update, search, discard, audit roundtrip', async (t) => {
@@ -126,18 +168,31 @@ test('memory tool: add, list, read, update, search, discard, audit roundtrip', a
   assert.equal(list.ok, true)
   assert.deepEqual(list.entries.map((entry) => entry.file).sort(), ['other-memory.md', 'price-rule.md', 'user-note.md'])
   const priceList = list.entries.find((entry) => entry.file === 'price-rule.md')
-  assert.equal(priceList.links, 1)
   assert.equal(priceList.scope, 'project')
   assert.equal(priceList.type, 'semantic')
+  assert.equal(Object.hasOwn(priceList, 'revision'), false)
 
   const read = await call({ action: 'read', file: 'price-rule.md', scope: 'project' })
   assert.equal(read.ok, true, JSON.stringify(read))
-  assert.equal(read.revision, added.revision)
+  assert.equal(Object.hasOwn(read, 'revision'), false)
   assert.match(read.body, /分组键/u)
-  assert.equal(read.meta.name, 'price-rule')
-  const otherPointer = read.neighbors.sameTag.find((node) => node.file === 'other-memory.md')
-  assert.ok(otherPointer, 'same-tag neighbor should be returned as a pointer')
-  assert.equal(Object.hasOwn(otherPointer, 'body'), false, 'neighbor pointers must not carry the body')
+  assert.equal(read.description, '同价同调按同一物料同价')
+  assert.deepEqual(read.tags, ['price-adjustment', 'workbook'])
+  assert.equal(Object.hasOwn(read, 'related'), false)
+  const readText = env.tool.output.render({}, read)[0].text
+  assert.equal(readText.includes('revision'), false)
+  assert.equal(readText.includes(context.rootDir), false)
+  assert.equal(readText.includes('分组键是名称'), true)
+  assert.equal(readText.split('分组键是名称').length - 1, 1, 'body appears once')
+  assert.equal(readText.split('同价同调按同一物料同价').length - 1, 1, 'description appears once')
+  assert.equal(readText.split('tags: price-adjustment, workbook').length - 1, 1, 'tags appear once')
+  assert.equal(readText.includes('same tag'), false)
+  const related = await call({ action: 'read', file: 'price-rule.md', scope: 'project', related: true })
+  const otherPointer = related.related.sameTag.find((node) => node.name === 'other-memory')
+  assert.ok(otherPointer, 'same-tag neighbor should be returned only when requested')
+  assert.equal(Object.hasOwn(otherPointer, 'body'), false)
+  const relatedText = env.tool.output.render({}, related)[0].text
+  assert.match(relatedText, /same tag: .*other-memory/u)
 
   const updated = await call({
     action: 'update',
@@ -146,23 +201,12 @@ test('memory tool: add, list, read, update, search, discard, audit roundtrip', a
     old_string: '分组键是名称',
     new_string: '分组键：名称',
     title: '调价分组口径（新）',
-    expected_revision: added.revision,
   })
   assert.equal(updated.ok, true, JSON.stringify(updated))
-  assert.notEqual(updated.revision, added.revision)
   assert.equal(updated.entry.meta.title, '调价分组口径（新）')
   assert.match(updated.entry.body, /分组键：名称/u)
-
-  const stale = await call({
-    action: 'update',
-    file: 'price-rule.md',
-    scope: 'project',
-    old_string: '分组键',
-    new_string: '分组键2',
-    expected_revision: added.revision,
-  })
-  assert.equal(stale.ok, false)
-  assert.equal(stale.code, 'MEMORY_STALE')
+  const updateText = env.tool.output.render({}, updated)[0].text
+  assert.equal(updateText.includes(updated.revision), false)
 
   const missingAnchor = await call({
     action: 'update',
@@ -196,11 +240,6 @@ test('memory tool: add, list, read, update, search, discard, audit roundtrip', a
   assert.equal(searchScope.ok, true)
   assert.deepEqual(searchScope.results.map((result) => result.file), ['user-note.md'])
 
-  const searchExpanded = await call({ action: 'search', tag: 'workbook', expand: 1 })
-  assert.equal(searchExpanded.ok, true)
-  const expandedPrice = searchExpanded.results.find((result) => result.file === 'price-rule.md')
-  assert.ok(expandedPrice.neighbors.sameTag.some((node) => node.file === 'other-memory.md'))
-
   const noCondition = await call({ action: 'search' })
   assert.equal(noCondition.ok, false)
   assert.equal(noCondition.code, 'MEMORY_ARGUMENT')
@@ -214,11 +253,17 @@ test('memory tool: add, list, read, update, search, discard, audit roundtrip', a
   assert.deepEqual(invalidList.entries.map((entry) => entry.file), ['other-memory.md'])
   const indexAfterDiscard = await readFile(join(context.rootDir, 'MEMORY.md'), 'utf8')
   assert.equal(indexAfterDiscard.includes('other-memory.md'), false)
+  const rawAfterDiscard = await readFile(join(context.rootDir, 'other-memory.md'), 'utf8')
+  const repeated = await call({ action: 'discard', file: 'other-memory.md', scope: 'project' })
+  assert.equal(repeated.ok, true, JSON.stringify(repeated))
+  assert.equal(repeated.alreadyInvalid, true)
+  assert.equal(repeated.revision, discarded.revision)
+  assert.equal(await readFile(join(context.rootDir, 'other-memory.md'), 'utf8'), rawAfterDiscard)
+  assert.match(env.tool.output.render({}, repeated)[0].text, /^already discarded /u)
 
   const audit = await call({ action: 'audit' })
-  assert.equal(audit.ok, true, JSON.stringify(audit))
-  assert.ok(Array.isArray(audit.issues))
-  assert.equal(typeof audit.counts.errors, 'number')
+  assert.equal(audit.ok, false)
+  assert.match(audit.error, /unknown action/u)
 
   const discardAlwaysOn = await call({ action: 'discard', file: 'always-on.md', scope: 'project' })
   assert.equal(discardAlwaysOn.ok, false)
@@ -312,8 +357,7 @@ test('memory tool: add supports supersedes and marks the old memory invalid', as
   assert.equal(newer.ok, true, JSON.stringify(newer))
   assert.equal(newer.entry.meta.supersedes, 'old-rule')
   assert.equal(newer.superseded.file, 'old-rule.md')
-  const readOld = await call({ action: 'read', file: 'old-rule.md', scope: 'project' })
-  assert.equal(readOld.meta.status, 'invalid')
+  assert.equal((await env.context.projectStore.readFile('old-rule.md')).meta.status, 'invalid')
   const index = await readFile(join(env.context.rootDir, 'MEMORY.md'), 'utf8')
   assert.equal(index.includes('old-rule.md'), false)
   assert.match(index, /new-rule\.md/u)
@@ -424,7 +468,7 @@ test('permission: allows memory-root markdown writes, denies MEMORY.md, rebuilds
   const index = await readFile(join(env.context.rootDir, 'MEMORY.md'), 'utf8')
   assert.match(index, /- \[Direct\]\(direct\.md\) — 直接写入 · #test/u)
   // The write path awaits a fresh prompt view, so the synchronous read is current.
-  assert.match(env.context.promptView(limitsFor(env.config)), /- \[Direct\]\(direct\.md\) — 直接写入 · #test/u)
+  assert.match(env.context.promptView(limitsFor(env.config)), /direct — 直接写入 #test/u)
 
   // A failed write does not rebuild anything and stays a plain accept.
   const failedDecision = await post[0](writeExec(join(env.context.rootDir, 'direct.md')), { isError: true, content: [] }, async () => ({ kind: 'accept' }))
@@ -474,6 +518,7 @@ function makeRouteCtx() {
   const ctx = {
     webServer: {
       register(definition) {
+        if (routes.has(definition.path)) throw new Error(`duplicate route ${definition.path}`)
         routes.set(definition.path, definition)
         return () => routes.delete(definition.path)
       },
@@ -529,7 +574,7 @@ test('routes: required auth, method check, files and read', async (t) => {
   const env = await makeEnv(t)
   const route = makeRouteCtx()
   installMemoryRoutes({ ctx: route.ctx, service: env.service, logger: env.logger })
-  assert.equal(route.routes.size, 15)
+  assert.equal(route.routes.size, 17)
   for (const definition of route.routes.values()) {
     assert.equal(definition.kind, 'exact')
     assert.equal(definition.auth, 'required')
@@ -664,10 +709,12 @@ test('routes: graph merges scopes for project roots, audit works, maintenance pl
   const projectNodeIds = projectGraph.body.graph.nodes.map((node) => node.id).sort()
   assert.ok(projectNodeIds.includes('project:price-rule.md'))
   assert.ok(projectNodeIds.includes('user:user-note.md'))
+  assert.ok(projectNodeIds.includes('tag:workbook'), 'shared tag becomes a hub across both scopes')
 
   const userGraph = await callRoute(route.routes, 'GET', '/memory/graph?root=user')
   assert.equal(userGraph.body.ok, true)
-  assert.ok(userGraph.body.graph.nodes.every((node) => node.scope === 'user'))
+  assert.ok(userGraph.body.graph.nodes.filter((node) => node.kind === 'memory').every((node) => node.scope === 'user'))
+  assert.equal(userGraph.body.graph.nodes.some((node) => node.kind === 'tag'), false, 'a tag used by one memory is not a hub')
 
   const audit = await callRoute(route.routes, 'GET', '/memory/audit?root=project%3Aws1')
   assert.equal(audit.body.ok, true)
@@ -686,7 +733,7 @@ test('routes: graph merges scopes for project roots, audit works, maintenance pl
   assert.ok(plan.body.audit)
 
   // Apply a hand-built plan (the plan endpoint itself calls the model).
-  const read = await env.call({ action: 'read', file: 'price-rule.md', scope: 'project' })
+  const read = await env.context.projectStore.readFile('price-rule.md')
   const planId = 'test-plan'
   env.service.plans.set(planId, {
     planId,
@@ -712,7 +759,7 @@ test('routes: graph merges scopes for project roots, audit works, maintenance pl
   assert.equal(applied.body.errors.length, 0)
   assert.ok(applied.body.backups.length >= 1)
   const reread = await env.call({ action: 'read', file: 'price-rule.md', scope: 'project' })
-  assert.equal(reread.meta.description, '整理后的描述')
+  assert.equal(reread.description, '整理后的描述')
   const backupEntries = await readdir(join(env.context.rootDir, '.backup'))
   assert.ok(backupEntries.length >= 1)
   const userBackupEntries = await readdir(join(env.registry.userRootDir, '.backup'))
@@ -733,8 +780,12 @@ test('routes: graph merges scopes for project roots, audit works, maintenance pl
   assert.equal(unknownPlan.body.code, 'MEMORY_PLAN_NOT_FOUND')
 })
 
-test('service: maintenance plan uses ctx.llm.stream and maintenanceModel override', async (t) => {
-  const env = await makeEnv(t, { maintenanceModel: 'maintenance-model' })
+test('service: maintenance plan uses the configured route and reasoning effort', async (t) => {
+  const env = await makeEnv(t, {
+    maintenanceProvider: 'provider-a',
+    maintenanceModel: 'maintenance-model',
+    maintenanceReasoningEffort: 'high',
+  })
   await seedForRoutes(env)
   const calls = []
   env.service.setLlm({
@@ -743,6 +794,9 @@ test('service: maintenance plan uses ctx.llm.stream and maintenanceModel overrid
         calls.push(options)
         yield { type: 'text-delta', text: '{"proposals":[]}' }
         yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+      async resolveModelInfo(provider, model) {
+        return { id: model, name: model, reasoning: { efforts: [{ id: 'high', name: 'High' }] } }
       },
     },
     agentDefaultModel: {
@@ -756,6 +810,7 @@ test('service: maintenance plan uses ctx.llm.stream and maintenanceModel overrid
   assert.equal(calls.length, 1)
   assert.equal(calls[0].provider, 'provider-a')
   assert.equal(calls[0].model, 'maintenance-model')
+  assert.equal(calls[0].reasoningEffort, 'high')
   assert.equal(typeof calls[0].system, 'string')
   assert.ok(calls[0].system.length > 0)
   assert.equal(calls[0].messages[0].role, 'user')
@@ -764,6 +819,9 @@ test('service: maintenance plan uses ctx.llm.stream and maintenanceModel overrid
     llm: {
       async *stream() {
         yield { type: 'finish', reason: { kind: 'error', failure: { code: 'PI_AI_ERROR', message: 'provider failed' } } }
+      },
+      async resolveModelInfo(provider, model) {
+        return { id: model, name: model, reasoning: { efforts: [{ id: 'high', name: 'High' }] } }
       },
     },
     agentDefaultModel: { currentSelection: () => ({ provider: 'provider-a', model: 'default-model' }) },
@@ -892,7 +950,7 @@ test('index: enabled mode registers the tool, permission, routes and per-agent p
   assert.equal(agentsInjection.guards.length, 1)
   assert.ok(agentsInjection.handlers.get('agent/created'))
   assert.ok(agentsInjection.handlers.get('agent/disposed'))
-  assert.ok(scopes.some((entry) => entry.services.includes('webServer') && entry.routes.length === 15))
+  assert.ok(scopes.some((entry) => entry.services.includes('webServer') && entry.routes.length === 17))
   assert.ok(scopes.some((entry) => entry.services.includes('llm')))
 
   const deadline = Date.now() + 2000
@@ -910,7 +968,7 @@ test('index: enabled mode registers the tool, permission, routes and per-agent p
   assert.equal(contexts[0].required, true)
   const sectionText = sections[0].text()
   assert.match(sectionText, /## Memory/u)
-  assert.match(sectionText, /Project memory/u)
+  assert.match(sectionText, /persistent memory/u)
   const contextText = contexts[0].text()
   assert.match(contextText, /## Always on/u)
 
@@ -949,7 +1007,7 @@ test('context: promptFlags select layers and generation blocks stale refresh wri
   let view = context.promptView(limitsFor(config))
   assert.equal(view.includes('## Always on'), false)
   assert.match(view, /## On file/u)
-  assert.match(view, /\[Alpha\]\(alpha\.md\)/u)
+  assert.match(view, /alpha — Alpha desc #test/u)
 
   context.promptFlags = { injectRules: true, injectIndex: true }
   await context.refreshPromptView(limitsFor(config))
@@ -997,12 +1055,12 @@ test('context: tool and service writes await refreshForRoot so the next prompt v
   assert.equal(env.context.promptView(limitsFor(env.config)).includes('price-rule.md'), false)
   const added = await env.call(addArgs())
   assert.equal(added.ok, true, JSON.stringify(added))
-  assert.match(env.context.promptView(limitsFor(env.config)), /\[调价分组口径\]\(price-rule\.md\)/u)
+  assert.match(env.context.promptView(limitsFor(env.config)), /price-rule — 同价同调按同一物料同价 #price-adjustment #workbook/u)
   const userAdded = await env.call(addArgs({
     file: 'user-note.md', title: '用户记忆', description: '跨工作区', scope: 'user', tags: ['user'], body: '用户正文。',
   }))
   assert.equal(userAdded.ok, true, JSON.stringify(userAdded))
-  assert.match(env.context.promptView(limitsFor(env.config)), /\[user\] .*user-note\.md/u)
+  assert.match(env.context.promptView(limitsFor(env.config)), /\[user\] user-note — 跨工作区/u)
   env.context.invalidate()
   assert.equal(env.context.promptCache.text, '')
 })
@@ -1054,9 +1112,6 @@ test('memory tool and service: user-only audit receives project paths', async (t
     body: `项目路径是 ${env.workspacePath} 。`,
   }))
   assert.equal(added.ok, true, JSON.stringify(added))
-  const toolAudit = await env.call({ action: 'audit', scope: 'user' })
-  assert.equal(toolAudit.ok, true, JSON.stringify(toolAudit))
-  assert.ok(toolAudit.issues.some((issue) => issue.code === 'SUSPICIOUS_USER_CONTENT'), JSON.stringify(toolAudit.issues))
   const serviceAudit = await env.service.audit('user')
   assert.equal(serviceAudit.ok, true, JSON.stringify(serviceAudit))
   assert.ok(serviceAudit.issues.some((issue) => issue.code === 'SUSPICIOUS_USER_CONTENT'), JSON.stringify(serviceAudit.issues))
@@ -1072,7 +1127,7 @@ test('memory tool: supersedes frees active count and index budget before the che
   assert.equal(replacement.ok, true, JSON.stringify(replacement))
   assert.equal(replacement.superseded.file, 'old.md')
   const oldRead = await env.call({ action: 'read', file: 'old.md', scope: 'project' })
-  assert.equal(oldRead.meta.status, 'invalid')
+  assert.equal((await env.context.projectStore.readFile('old.md')).meta.status, 'invalid')
   const index = await readFile(join(env.context.rootDir, 'MEMORY.md'), 'utf8')
   assert.match(index, /new\.md/u)
   assert.equal(index.includes('old.md'), false)
@@ -1103,7 +1158,7 @@ test('memory tool: supersedes failure rolls back the new file and reconciles', a
   assert.equal(index.includes('new.md'), false)
   assert.match(index, /old\.md/u)
   const oldRead = await env.call({ action: 'read', file: 'old.md', scope: 'project' })
-  assert.equal(oldRead.meta.status, 'active')
+  assert.equal((await env.context.projectStore.readFile('old.md')).meta.status, 'active')
 })
 
 test('memory tool: supersedes rollback failure is reported, not hidden', async (t) => {
@@ -1531,7 +1586,7 @@ test('memory tool: add with supersedes rejects a missing target', async (t) => {
   assert.equal(replacement.superseded.scope, 'user')
   assert.equal(replacement.superseded.file, 'old-user.md')
   const readOld = await env.call({ action: 'read', file: 'old-user.md', scope: 'user' })
-  assert.equal(readOld.meta.status, 'invalid')
+  assert.equal((await env.context.userStore.readFile('old-user.md')).meta.status, 'invalid')
 })
 
 test('memory tool and service: audit workspacePaths include current workingDirectory', async (t) => {
@@ -1550,17 +1605,6 @@ test('memory tool and service: audit workspacePaths include current workingDirec
     body: `当前工作目录是 ${movedDir} 。`,
   }), exec)
   assert.equal(added.ok, true, JSON.stringify(added))
-
-  const toolAudit = await tool.execute({ action: 'audit', scope: 'user' }, exec)
-  assert.equal(toolAudit.ok, true, JSON.stringify(toolAudit))
-  assert.ok(toolAudit.issues.some((issue) => issue.code === 'SUSPICIOUS_USER_CONTENT'), JSON.stringify(toolAudit.issues))
-
-  // The audit records the live directory on the registry, so the UI service
-  // audit for the user root sees it too.
-  assert.ok(env.registry.knownWorkingPaths().includes(movedDir))
-  const serviceAudit = await env.service.audit('user')
-  assert.equal(serviceAudit.ok, true, JSON.stringify(serviceAudit))
-  assert.ok(serviceAudit.issues.some((issue) => issue.code === 'SUSPICIOUS_USER_CONTENT'), JSON.stringify(serviceAudit.issues))
 
   // A registry with a live working-directory service exposes it without any
   // write hook having run first.
@@ -1660,4 +1704,225 @@ test('index: passes ctx.get("workingDirectory") to the write permission hook', a
   assert.ok(ensureCalls.length >= 1)
   assert.equal(ensureCalls[0].agent, agent)
   assert.match(guards[0](writeExecFor(agent, relative(moved, join(userRoot, 'MEMORY.md')))), /MEMORY\.md/u)
+})
+
+/* ------------------------------------------------------------- model settings */
+
+test('model settings: precedence, validation, clear and discovery', async (t) => {
+  const env = await makeEnv(t, { maintenanceProvider: 'provider-a', maintenanceModel: 'model-a' })
+  const llm = fakeModelLlm()
+  env.service.setLlm({
+    llm,
+    agentDefaultModel: { currentSelection: () => ({ provider: 'provider-a', model: 'default-model' }) },
+  })
+
+  const initial = await env.service.maintenanceModel()
+  assert.equal(initial.ok, true, JSON.stringify(initial))
+  assert.equal(initial.preference, null)
+  assert.equal(initial.effective.source, 'deployment')
+  assert.equal(initial.effective.provider, 'provider-a')
+  assert.equal(initial.effective.model, 'model-a')
+  assert.equal(Object.hasOwn(initial.effective, 'reasoningEffort'), false)
+
+  const saved = await env.service.setMaintenanceModel({
+    mode: 'route', provider: 'provider-b', model: 'model-b', reasoningEffort: 'high',
+  })
+  assert.equal(saved.ok, true, JSON.stringify(saved))
+  assert.equal(saved.effective.source, 'preference')
+  assert.equal(saved.effective.reasoningEffort, 'high')
+  const prefPath = join(env.storageRoot, 'preferences.json')
+  const pref = JSON.parse(await readFile(prefPath, 'utf8'))
+  assert.deepEqual(pref, {
+    version: 1,
+    maintenanceModel: { mode: 'route', provider: 'provider-b', model: 'model-b', reasoningEffort: 'high' },
+  })
+
+  const defaulted = await env.service.setMaintenanceModel({ mode: 'default' })
+  assert.equal(defaulted.effective.source, 'preference-default')
+  assert.equal(defaulted.effective.model, 'default-model')
+  assert.equal(defaulted.deployment.model, 'model-a')
+
+  const cleared = await env.service.clearMaintenanceModel()
+  assert.equal(cleared.preference, null)
+  assert.equal(cleared.effective.source, 'deployment')
+  await assert.rejects(() => readFile(prefPath, 'utf8'), err => err.code === 'ENOENT')
+
+  const half = await env.service.setMaintenanceModel({ mode: 'route', provider: 'provider-a' })
+  assert.equal(half.ok, false)
+  assert.equal(half.code, 'MEMORY_MODEL_ROUTE_INVALID')
+  const badEffort = await env.service.setMaintenanceModel({
+    mode: 'route', provider: 'provider-a', model: 'model-a', reasoningEffort: 'max',
+  })
+  assert.equal(badEffort.ok, false)
+  assert.equal(badEffort.code, 'MEMORY_MODEL_ROUTE_INVALID')
+  const badModel = await env.service.setMaintenanceModel({ mode: 'route', provider: 'provider-a', model: 'nope' })
+  assert.equal(badModel.code, 'MEMORY_MODEL_ROUTE_INVALID')
+  const badMode = await env.service.setMaintenanceModel({ mode: 'other' })
+  assert.equal(badMode.code, 'MEMORY_MODEL_ARGUMENT')
+
+  const noEffort = await env.service.setMaintenanceModel({ mode: 'route', provider: 'provider-a', model: 'model-a' })
+  assert.equal(noEffort.ok, true)
+  assert.equal(Object.hasOwn(noEffort.effective, 'reasoningEffort'), false)
+  const noEffortPlan = await env.service.planMaintenance('project:ws1')
+  assert.equal(noEffortPlan.ok, true, JSON.stringify(noEffortPlan))
+  assert.equal(llm.calls.length, 1)
+  assert.equal(Object.hasOwn(llm.calls[0], 'reasoningEffort'), false)
+
+  const providers = await env.service.discoverModels({})
+  assert.deepEqual(providers.providers.map((item) => item.id), ['provider-a', 'provider-b'])
+  const models = await env.service.discoverModels({ provider: 'provider-a' })
+  assert.deepEqual(models.models.map((item) => item.id), ['model-a', 'default-model'])
+  assert.deepEqual(models.models[0].efforts.map((item) => item.id), ['low', 'high'])
+  assert.equal(models.models[0].efforts[0].isDefault, true)
+  assert.equal(models.models[0].defaultEffort, 'low')
+  const info = await env.service.discoverModels({ provider: 'provider-a', model: 'model-a' })
+  assert.equal(info.model.name, 'Model A')
+  const unknownProvider = await env.service.discoverModels({ provider: 'missing' })
+  assert.equal(unknownProvider.code, 'MEMORY_MODEL_ROUTE_INVALID')
+  const modelWithoutProvider = await env.service.discoverModels({ model: 'model-a' })
+  assert.equal(modelWithoutProvider.code, 'MEMORY_MODEL_ARGUMENT')
+  const unknownModel = await env.service.discoverModels({ provider: 'provider-a', model: 'missing' })
+  assert.equal(unknownModel.code, 'MEMORY_MODEL_ROUTE_INVALID')
+
+  env.service.setLlm({
+    llm,
+    agentDefaultModel: { currentSelection: () => ({ provider: 'provider-a', model: 'gone' }) },
+  })
+  const badDefault = await env.service.setMaintenanceModel({ mode: 'default' })
+  assert.equal(badDefault.ok, false)
+  assert.equal(badDefault.code, 'MEMORY_MODEL_ROUTE_INVALID')
+})
+
+test('model settings: invalid saved preference and legacy deployment do not fall back', async (t) => {
+  const env = await makeEnv(t, { maintenanceProvider: 'provider-a', maintenanceModel: 'model-a' })
+  const llm = fakeModelLlm()
+  env.service.setLlm({
+    llm,
+    agentDefaultModel: { currentSelection: () => ({ provider: 'provider-a', model: 'default-model' }) },
+  })
+  await mkdir(env.storageRoot, { recursive: true })
+  const prefPath = join(env.storageRoot, 'preferences.json')
+  await writeFile(prefPath, JSON.stringify({
+    version: 1,
+    maintenanceModel: { mode: 'route', provider: 'provider-a', model: 'gone' },
+  }))
+
+  const invalid = await env.service.maintenanceModel()
+  assert.equal(invalid.ok, true)
+  assert.equal(invalid.effective, null)
+  assert.match(invalid.effectiveError, /not available/u)
+  const plan = await env.service.planMaintenance('project:ws1')
+  assert.equal(plan.ok, true)
+  assert.deepEqual(plan.proposals, [])
+  assert.match(plan.modelError, /not available/u)
+  assert.equal(llm.calls.length, 0, 'an invalid preference must not fall back to another route')
+
+  await writeFile(prefPath, '{broken')
+  const corrupt = await env.service.maintenanceModel()
+  assert.equal(corrupt.ok, true)
+  assert.match(corrupt.preferenceError, /not valid JSON/u)
+  assert.equal(corrupt.effective, null)
+
+  await rm(prefPath, { force: true })
+  env.config.maintenanceProvider = ''
+  env.config.maintenanceModel = 'model-a'
+  const legacy = await env.service.maintenanceModel()
+  assert.equal(legacy.deployment, null)
+  assert.match(legacy.deploymentError, /needs both provider and model/u)
+  assert.equal(legacy.effective, null)
+  assert.match(legacy.effectiveError, /needs both provider and model/u)
+  assert.equal(llm.calls.length, 0)
+})
+
+test('routes: maintenance model settings and model discovery', async (t) => {
+  const env = await makeEnv(t)
+  const route = makeRouteCtx()
+  installMemoryRoutes({ ctx: route.ctx, service: env.service, logger: env.logger })
+  const llm = fakeModelLlm()
+  env.service.setLlm({
+    llm,
+    agentDefaultModel: { currentSelection: () => ({ provider: 'provider-a', model: 'default-model' }) },
+  })
+
+  let response = await callRoute(route.routes, 'GET', '/memory/maintenance/model')
+  assert.equal(response.status, 200)
+  assert.equal(response.body.ok, true)
+  assert.equal(response.body.effective.source, 'dsh-default')
+  response = await callRoute(route.routes, 'GET', '/memory/models')
+  assert.deepEqual(response.body.providers.map((item) => item.id), ['provider-a', 'provider-b'])
+  response = await callRoute(route.routes, 'GET', '/memory/models?provider=provider-a')
+  assert.deepEqual(response.body.models.map((item) => item.id), ['model-a', 'default-model'])
+  response = await callRoute(route.routes, 'GET', '/memory/models?provider=provider-a&model=model-a')
+  assert.equal(response.body.model.id, 'model-a')
+  response = await callRoute(route.routes, 'GET', '/memory/models?provider=missing')
+  assert.equal(response.body.ok, false)
+  assert.equal(response.body.code, 'MEMORY_MODEL_ROUTE_INVALID')
+  response = await callRoute(route.routes, 'GET', '/memory/models?model=model-a')
+  assert.equal(response.body.code, 'MEMORY_MODEL_ARGUMENT')
+
+  response = await callRoute(route.routes, 'POST', '/memory/maintenance/model', {
+    body: { mode: 'route', provider: 'provider-b', model: 'model-b', reasoningEffort: 'high' },
+  })
+  assert.equal(response.body.ok, true, JSON.stringify(response.body))
+  assert.equal(response.body.effective.source, 'preference')
+  assert.equal(response.body.effective.reasoningEffort, 'high')
+  response = await callRoute(route.routes, 'POST', '/memory/maintenance/model', { body: { clear: true } })
+  assert.equal(response.body.preference, null)
+  assert.equal(response.body.effective.source, 'dsh-default')
+
+  response = await callRoute(route.routes, 'POST', '/memory/models', { body: {} })
+  assert.equal(response.status, 405)
+
+  env.service.clearLlm()
+  response = await callRoute(route.routes, 'GET', '/memory/models')
+  assert.equal(response.status, 200)
+  assert.equal(response.body.ok, false)
+  assert.equal(response.body.code, 'MEMORY_MODEL_UNAVAILABLE')
+})
+
+test('service: saved preference drives the next plan and stale plans are skipped', async (t) => {
+  const env = await makeEnv(t, { maintenanceProvider: 'provider-a', maintenanceModel: 'model-a' })
+  const added = await seedForRoutes(env)
+  const llm = fakeModelLlm()
+  llm.proposals = [{
+    kind: 'update',
+    scope: 'project',
+    targets: [{ file: 'price-rule.md', scope: 'project' }],
+    rationale: 'rename description',
+    changes: { description: '整理后的描述' },
+  }]
+  env.service.setLlm({
+    llm,
+    agentDefaultModel: { currentSelection: () => ({ provider: 'provider-a', model: 'default-model' }) },
+  })
+  const saved = await env.service.setMaintenanceModel({
+    mode: 'route', provider: 'provider-b', model: 'model-b', reasoningEffort: 'high',
+  })
+  assert.equal(saved.ok, true, JSON.stringify(saved))
+
+  const plan = await env.service.planMaintenance('project:ws1')
+  assert.equal(plan.ok, true, JSON.stringify(plan))
+  assert.equal(plan.modelError, undefined)
+  assert.equal(plan.proposals.length, 1)
+  assert.equal(Object.hasOwn(plan.proposals[0].targets[0], 'revision'), false)
+  assert.equal(llm.calls.length, 1)
+  assert.equal(llm.calls[0].provider, 'provider-b')
+  assert.equal(llm.calls[0].model, 'model-b')
+  assert.equal(llm.calls[0].reasoningEffort, 'high')
+  const userPrompt = llm.calls[0].messages[0].content[0].text
+  assert.equal(userPrompt.includes(added.revision), false, 'the model prompt never carries the revision')
+
+  const stored = env.service.plans.get(plan.planId)
+  assert.equal(stored.proposals[0].targets[0].revision, added.revision)
+  const updated = await env.call({
+    action: 'update', file: 'price-rule.md', scope: 'project', description: '并发修改',
+  })
+  assert.equal(updated.ok, true, JSON.stringify(updated))
+  const applied = await env.service.applyMaintenance('project:ws1', plan.planId, ['p1'])
+  assert.equal(applied.ok, true, JSON.stringify(applied))
+  assert.equal(applied.applied.length, 0)
+  assert.equal(applied.skipped.length, 1)
+  assert.equal(applied.skipped[0].reason, 'stale')
+  const entry = await env.context.projectStore.readFile('price-rule.md')
+  assert.equal(entry.meta.description, '并发修改')
 })

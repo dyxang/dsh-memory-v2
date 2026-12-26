@@ -21,7 +21,9 @@ export const CONFIG_DEFAULTS = {
   injectRules: true,
   injectIndex: true,
   allowMemoryWrites: true,
+  maintenanceProvider: '',
   maintenanceModel: '',
+  maintenanceReasoningEffort: '',
   alwaysOnUserLines: 40,
   alwaysOnUserChars: 4000,
   alwaysOnProjectLines: 20,
@@ -78,7 +80,9 @@ export function normalizeConfig(raw) {
     else out[key] = Boolean(v);
   }
   out.storageRoot = typeof out.storageRoot === 'string' ? out.storageRoot.trim() : '';
+  out.maintenanceProvider = typeof out.maintenanceProvider === 'string' ? out.maintenanceProvider.trim() : '';
   out.maintenanceModel = typeof out.maintenanceModel === 'string' ? out.maintenanceModel.trim() : '';
+  out.maintenanceReasoningEffort = typeof out.maintenanceReasoningEffort === 'string' ? out.maintenanceReasoningEffort.trim() : '';
   return out;
 }
 

@@ -18,33 +18,18 @@ function mergeLimits(limits) {
   };
 }
 
-export function buildMemoryContent({ userRoot = '', projectRoot = '', limits = DEFAULT_LIMITS } = {}) {
-  const lim = mergeLimits(limits);
+export function buildMemoryContent() {
   return [
     '## Memory',
     '',
-    'You have persistent memory stored as Markdown files. The always-on rules and the on-file index are injected every turn; read an on-file body only when its index line is relevant. Use the `memory` tool to read and maintain memory.',
+    'You have persistent memory stored as Markdown files. Use the `memory` tool to recall or change it; do not edit memory files directly. Save durable facts, decisions, preferences, and reusable methods that will matter in a later session. Do not save temporary task state.',
     '',
-    'Roots:',
-    `- User memory (shared across all workspaces): \`${userRoot}\``,
-    `- Project memory (this workspace only): \`${projectRoot}\``,
+    '`user` scope applies in every workspace; `project` scope belongs to this workspace only. Keep cross-workspace facts in `user` and workspace-specific facts in `project`.',
     '',
-    'Each memory file has YAML frontmatter: `name` (slug matching the file name), `title` (short single line), `description` (one-line summary used for recall), `type` (`semantic`: facts, concepts, rules, addresses; `episodic`: specific experiences, events, outcomes; `procedural`: methods, workflows, rules), `scope` (`user` or `project`, must match its root), `layer` (`always-on` or `on-file`, must match the file name), `tags` (one or more lowercase hyphenated tags), `status` (`active` or `invalid`), `created`, `updated`, and optional `source` and `supersedes`.',
+    '`always-on` rules are injected every turn for every task, so use them only for short rules that must always apply. `on-file` memories inject a name, description, and tags; read the body only when that description is relevant to the task.',
     '',
-    'Contact between memories is explicit: shared tags form undirected edges, and `[[name]]` in a body links to another memory (`[[name|alias]]` is allowed). Every active memory needs at least one tag and should have at least one neighbor; add a link or a shared tag instead of leaving it isolated. `supersedes: old-name` replaces an older memory, which becomes `status: invalid`.',
-    '',
-    'Always-on: `always-on.md` in each root holds one standalone rule per line; blank lines and HTML comments are ignored. On-file: every other memory appears only as one index line in `MEMORY.md`.',
-    '',
-    'Scope rule: put only facts that hold in every workspace in `user` (identity, preferences, cross-workspace rules, container facts, proxy, absolute tool paths); anything specific to this workspace belongs in `project`. Do not duplicate across scopes.',
-    '',
-    `Budgets (hard limits): always-on rules user ${lim.alwaysOn.user.lines} lines / ${lim.alwaysOn.user.chars} chars, project ${lim.alwaysOn.project.lines} lines / ${lim.alwaysOn.project.chars} chars; merged on-file index ${lim.index.lines} lines / ${lim.index.chars} chars; one on-file body ${lim.bodyChars} chars; active on-file memories per scope ${lim.maxActivePerScope}.`,
-    '',
-    'Write gates: `add` and `update` are rejected when a write would exceed a budget; merge, update, or discard first. Do not edit memory files directly when the memory tool is available: direct edits bypass the gates and are reported by `audit`. If a write is rejected, do not work around it.',
-    '',
-    'Tool actions: `list` (entries by scope), `read` (body plus revision, links, backlinks, and neighbor pointers), `add` (new on-file memory, or append rules to `always-on.md`), `update` (replace an anchor with `old_string`/`new_string`, optionally change title, description, tags; never scope, type, layer, or name), `search` (substring plus tag/scope/type/layer filters), `discard` (mark `status: invalid`), `audit` (read-only structural check).',
-    '',
-    'Never edit `MEMORY.md` by hand; the host maintains it from active on-file memories. You may only discard memories, never delete them; deletion is reserved for the user in the UI. Do not store working memory or one-off task state.',
-  ].join('\n');
+    'Keep memories concise and searchable. Update an existing memory instead of duplicating it. Relate memories with shared tags or `[[name]]` links. Discard obsolete memories; deletion belongs to the user in Memory settings. The tool enforces size limits and reports how to recover when a write is too large.',
+  ].join('\n')
 }
 
 function normalizeMemoryList(memories) {
@@ -53,35 +38,28 @@ function normalizeMemoryList(memories) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return;
     const meta = entry.meta && typeof entry.meta === 'object' ? entry.meta : {};
     const scope = entry.scope ?? meta.scope ?? scopeHint ?? '';
-    const item = {
+    const status = meta.status ?? entry.status ?? 'active';
+    const layer = meta.layer ?? entry.layer ?? 'on-file';
+    if (status !== 'active' || layer !== 'on-file') return;
+    const body = typeof entry.body === 'string'
+      ? entry.body
+      : (typeof entry.content === 'string' ? entry.content : '');
+    out.push({
       scope,
       file: entry.file ?? '',
-      revision: entry.revision ?? '',
-      name: meta.name ?? entry.name ?? '',
       title: meta.title ?? entry.title ?? '',
       description: meta.description ?? entry.description ?? '',
       type: meta.type ?? entry.type ?? '',
-      layer: meta.layer ?? entry.layer ?? '',
       tags: Array.isArray(meta.tags)
         ? [...meta.tags]
-        : Array.isArray(entry.tags)
-          ? [...entry.tags]
-          : [],
-      status: meta.status ?? entry.status ?? '',
-      body: typeof entry.body === 'string' ? entry.body : typeof entry.content === 'string' ? entry.content : '',
-    };
-    if (meta.supersedes ?? entry.supersedes) item.supersedes = meta.supersedes ?? entry.supersedes;
-    out.push(item);
+        : (Array.isArray(entry.tags) ? [...entry.tags] : []),
+      body,
+    });
   };
   if (Array.isArray(memories)) {
     for (const entry of memories) push(entry);
   } else if (memories && typeof memories === 'object') {
-    for (const [key, scope] of [
-      ['user', 'user'],
-      ['project', 'project'],
-      ['userEntries', 'user'],
-      ['projectEntries', 'project'],
-    ]) {
+    for (const [key, scope] of [['user', 'user'], ['project', 'project'], ['userEntries', 'user'], ['projectEntries', 'project']]) {
       if (!Array.isArray(memories[key])) continue;
       for (const entry of memories[key]) push(entry, scope);
     }
@@ -98,15 +76,15 @@ function normalizeAuditIssues(audit) {
 export function buildMaintenancePrompt({ memories, audit, limits = DEFAULT_LIMITS } = {}) {
   const lim = mergeLimits(limits);
   const system = [
-    'You are a memory maintenance reviewer. You review the supplied long-term memories and propose minimal, concrete edits. Base every proposal only on the supplied memories and audit issues; never invent facts or use outside knowledge.',
+    'You are a memory maintenance reviewer. Review the supplied long-term memories and propose minimal, concrete edits. Base every proposal only on the supplied memories and audit issues; never invent facts or use outside knowledge.',
     '',
     'Return ONLY one JSON object, with no prose and no Markdown code fences, in exactly this shape:',
-    '{"proposals":[{"id":"p1","kind":"update","scope":"project","targets":[{"file":"name.md","scope":"project","revision":"..."}],"rationale":"...","changes":{"title":"...","description":"...","tags":["..."],"body":"...","toScope":"user"}}]}',
+    '{"proposals":[{"id":"p1","kind":"update","scope":"project","targets":[{"file":"name.md","scope":"project"}],"rationale":"...","changes":{"title":"...","description":"...","tags":["..."],"body":"...","toScope":"user"}}]}',
     '',
     'Rules:',
     '- `proposals` is an array; use an empty array when nothing should change. The host assigns stable ids `p1`, `p2`, ... in order.',
     '- `kind` is one of: `update`, `retag`, `link`, `merge`, `discard`, `delete`, `move-scope`.',
-    '- `targets` must copy the exact `file`, `scope`, and `revision` of every memory you touch; `targets[0]` is the primary target.',
+    '- `targets` names the exact `file` and `scope` of every memory you touch; `targets[0]` is the primary target.',
     '- `changes` may contain only `title`, `description`, `tags`, `body`, `toScope`.',
     '- `update`: rewrite title/description/tags/body of targets[0]. `retag`: change tags. `link`: add `[[name]]` links by rewriting body while preserving the original meaning.',
     '- `merge`: targets[0] is kept and updated with the merged content; every other target becomes `invalid`.',
@@ -116,7 +94,7 @@ export function buildMaintenancePrompt({ memories, audit, limits = DEFAULT_LIMIT
     '- Fix audit issues where possible: link or merge isolated memories, repair dangling links, add tags, shorten oversized bodies, and merge duplicates.',
     '- Every proposal needs a `rationale` grounded in the supplied memories or audit issues.',
     '- Keep the original language of each memory. Do not change `name`, `type`, `layer`, or `status` directly.',
-    '- Output valid JSON only; copy revision strings verbatim.',
+    '- Output valid JSON only.',
   ].join('\n');
 
   const issues = normalizeAuditIssues(audit);
@@ -290,18 +268,13 @@ export function parseMaintenanceResponse(text) {
         targetError = `${tw}: invalid file ${JSON.stringify(target.file)}`;
         break;
       }
-      const revision = typeof target.revision === 'string' ? target.revision.trim() : '';
-      if (!revision) {
-        targetError = `${tw}: revision is required`;
-        break;
-      }
       const key = `${scope}:${file}`;
       if (seenTargets.has(key)) {
         targetError = `${tw}: duplicate target ${key}`;
         break;
       }
       seenTargets.add(key);
-      targets.push({ file, scope, revision });
+      targets.push({ file, scope });
     }
     if (targetError) {
       errors.push(targetError);
