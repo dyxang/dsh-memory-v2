@@ -19,6 +19,7 @@ import {
 import { isAlwaysOnFile, isSafeMemoryFile } from '../src/paths.js'
 import {
   isSlug,
+  normalizeBody,
   renderMemoryFile,
   rulesFromBody,
   today,
@@ -53,7 +54,7 @@ const PARAMETERS = {
     scope: { type: 'string', enum: ['user', 'project'], description: 'Memory scope. Required by add; optional selector for read/update/search/discard/list.' },
     layer: { type: 'string', enum: ['always-on', 'on-file'], description: 'Injection layer. Required by add; for always-on, body lines are appended to that scope\'s always-on.md.' },
     tags: { type: 'array', items: { type: 'string' }, description: 'Lowercase kebab-case tags, at least one, unique. Required by add; may be changed by update.' },
-    body: { type: 'string', description: 'Complete Markdown body (without frontmatter). Required by add; for always-on it is one rule per line.' },
+    body: { type: 'string', description: 'Complete Markdown body (without frontmatter). Blank lines are removed before storing. Required by add; for always-on it is one rule per line.' },
     supersedes: { type: 'string', description: 'Name of an older memory this one replaces; the old memory is marked invalid after a successful add.' },
     old_string: { type: 'string', description: 'Exact text to replace in the body for update; must match exactly once.' },
     new_string: { type: 'string', description: 'Replacement text for old_string; may be empty. Required with old_string.' },
@@ -71,7 +72,7 @@ const PARAMETERS = {
  * @param {{registry: import('./context.js').MemoryContextRegistry, config: Record<string, unknown>, logger?: {warn: (message: string) => void}}} options
  * @returns {object}
  */
-export function createMemoryTool({ registry, config, logger }) {
+export function createMemoryTool({ registry, config, logger, onMutated }) {
   return {
     name: 'memory',
     description: ACTION_DESCRIPTION,
@@ -93,15 +94,16 @@ export function createMemoryTool({ registry, config, logger }) {
         return { ok: false, action, error: 'memory is not available for this session' }
       }
       const limits = limitsFor(config)
+      let result
       try {
         switch (action) {
-          case 'list': return await actionList({ memory, args })
-          case 'read': return await actionRead({ memory, args })
-          case 'add': return await actionAdd({ memory, args, limits, sessionId, registry })
-          case 'update': return await actionUpdate({ memory, args, limits, registry })
-          case 'search': return await actionSearch({ memory, args })
-          case 'discard': return await actionDiscard({ memory, args, registry })
-          default: return { ok: false, action, error: `unknown action: ${action}` }
+          case 'list': result = await actionList({ memory, args }); break
+          case 'read': result = await actionRead({ memory, args }); break
+          case 'add': result = await actionAdd({ memory, args, limits, sessionId, registry }); break
+          case 'update': result = await actionUpdate({ memory, args, limits, registry }); break
+          case 'search': result = await actionSearch({ memory, args }); break
+          case 'discard': result = await actionDiscard({ memory, args, registry }); break
+          default: result = { ok: false, action, error: `unknown action: ${action}` }
         }
       } catch (error) {
         const code = typeof error?.code === 'string' ? error.code : undefined
@@ -120,6 +122,16 @@ export function createMemoryTool({ registry, config, logger }) {
           ...(Array.isArray(error?.remaining) && error.remaining.length > 0 ? { remaining: error.remaining } : {}),
         }
       }
+      if (result?.ok === true && (action === 'add' || action === 'update' || action === 'discard') && typeof onMutated === 'function') {
+        try {
+          // Maintenance runs after the write is committed and never blocks or
+          // changes the tool result; failures are logged by the scheduler.
+          onMutated(memory, result && typeof result.file === 'string' ? { excludeTargets: [{ scope: result.scope, file: result.file }] } : {})
+        } catch (error) {
+          logger?.warn?.(`dsh-memory: consolidation scheduling failed: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+      return result
     },
   }
 }
@@ -308,8 +320,10 @@ async function actionAdd({ memory, args, limits, sessionId, registry }) {
   }
   const validation = validateMemoryMeta(meta, { scope, file })
   if (!validation.ok) throw argument(validation.errors.join('; ') || 'invalid memory metadata')
-  if (body.length > limits.bodyChars) {
-    throw memoryError('MEMORY_BUDGET', `memory body would exceed the per-memory budget: ${body.length}/${limits.bodyChars} characters; shorten it or split into linked memories`)
+  const storedBody = normalizeBody(body)
+  if (storedBody.length === 0) throw argument('body must contain at least one non-empty line')
+  if (storedBody.length > limits.bodyChars) {
+    throw memoryError('MEMORY_BUDGET', `memory body would exceed the per-memory budget: ${storedBody.length}/${limits.bodyChars} characters; shorten it or split into linked memories`)
   }
   const entriesByScope = await entriesFor(memory)
   const existing = [...entriesByScope.user, ...entriesByScope.project]
@@ -347,9 +361,9 @@ async function actionAdd({ memory, args, limits, sessionId, registry }) {
       meta: { ...supersedeTarget.entry.meta, status: 'invalid' },
     })
   }
-  const nextEntries = withEntry(budgetEntries, scope, { file, meta, body, valid: true, revision: '' })
+  const nextEntries = withEntry(budgetEntries, scope, { file, meta, body: storedBody, valid: true, revision: '' })
   assertIndexBudget(nextEntries, limits, 'add')
-  const content = renderMemoryFile(meta, body)
+  const content = renderMemoryFile(meta, storedBody)
   let written
   let superseded
   let warnings = []
@@ -453,7 +467,7 @@ async function actionUpdateOnce({ memory, args, limits, registry }) {
   const validation = validateMemoryMeta(prospectiveMeta, { scope: found.scope, file })
   if (!validation.ok) throw argument(validation.errors.join('; ') || 'invalid memory metadata')
 
-  const effectiveBody = nextBody ?? entry.body ?? ''
+  const effectiveBody = normalizeBody(nextBody ?? entry.body ?? '')
   if (isAlwaysOnFile(file)) {
     if (nextBody !== undefined) {
       const resultingRules = rulesFromBody(nextBody)

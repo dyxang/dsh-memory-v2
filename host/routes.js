@@ -75,6 +75,23 @@ export function installMemoryRoutes({ ctx, service, logger }) {
     body.proposalIds,
   ))
 
+  register('POST', '/memory/consolidate/plan', ({ body }) => service.planConsolidation(
+    body.root,
+    { trigger: typeof body.trigger === 'string' ? body.trigger : 'manual' },
+  ))
+  register('POST', '/memory/consolidate/apply', ({ body }) => service.applyConsolidation(
+    body.root,
+    body.planId,
+    body.operationIds ?? body.proposalIds,
+    { applyAuto: body.applyAuto === true },
+  ))
+  register('POST', '/memory/consolidate/confirm', ({ body }) => service.confirmInferred(
+    body.root,
+    body.scope,
+    body.file,
+    body.expectedRevision ?? body.expected_revision,
+  ))
+
   for (const [path, handlers] of handlersByPath) {
     ctx.effect(() => ctx.webServer.register({
       kind: 'exact',

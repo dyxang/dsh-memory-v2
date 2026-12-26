@@ -38,6 +38,9 @@ window.__ModuleLoader__.load({
       maintenancePlan: '/memory/maintenance/plan',
       maintenanceApply: '/memory/maintenance/apply',
       maintenanceModel: '/memory/maintenance/model',
+      consolidatePlan: '/memory/consolidate/plan',
+      consolidateApply: '/memory/consolidate/apply',
+      consolidateConfirm: '/memory/consolidate/confirm',
       models: '/memory/models',
     };
 
@@ -103,6 +106,19 @@ window.__ModuleLoader__.load({
         'detail.updated': 'Updated',
         'detail.source': 'Source',
         'detail.supersedes': 'Supersedes',
+        'detail.mergedFrom': 'Merged from',
+        'detail.compactedFrom': 'Compacted from',
+        'detail.supersededBy': 'Archived by',
+        'detail.archivedAt': 'Archived at',
+        'detail.archivedReason': 'Archive reason',
+        'detail.inferred': 'Inferred',
+        'detail.inferredFrom': 'Inferred from',
+        'detail.basis': 'Basis',
+        'detail.confirmed': 'Confirmed',
+        'detail.stale': 'Stale',
+        'detail.conflict': 'Conflict',
+        'detail.conflictWith': 'Conflict with',
+        'detail.action.confirmInferred': 'Confirm inference',
         'detail.revision': 'Revision',
         'detail.invalidBanner': 'This memory is discarded: it is out of the index and default retrieval. Restore it to make it active again.',
         'detail.formatErrors': 'Format errors: {errors}',
@@ -196,7 +212,7 @@ window.__ModuleLoader__.load({
         'maint.model.source.deployment': 'plugin configuration',
         'maint.model.source.dsh-default': 'DSH default',
         'maint.model.noEffort': 'model default',
-        'maint.intro': 'Maintenance is manual. The structural audit is read-only. Generating proposals calls the model once when there are active memories to review, plus at most one automatic repair call if no proposal can be validated; nothing changes until you select proposals and apply them.',
+        'maint.intro': 'Model maintenance is manual. The structural audit is read-only. Generating proposals calls the model once when there are active memories to review, plus at most one automatic repair call if no proposal can be validated; nothing changes until you select proposals and apply them.',
         'maint.backupHint': 'Applying proposals first backs up both roots under .backup/<timestamp>-maintenance/.',
         'maint.audit.title': 'Structural audit',
         'maint.audit.run': 'Run audit',
@@ -232,6 +248,36 @@ window.__ModuleLoader__.load({
         'maint.plan.applyConfirm': 'Apply {count} selected proposals? Both roots are backed up first.',
         'maint.plan.noneSelected': 'Select at least one proposal first.',
         'maint.plan.defaultSelectionHint': 'Only low-risk proposals (update, retag, link) are ticked by default; tick discard, delete, merge, or move-scope explicitly if you want them applied.',
+        'consolidate.title': 'Consolidation (dedup & compression)',
+        'consolidate.intro': 'A manual dry-run of entry-level consolidation. Exact duplicates and safe compaction are automatic operations; similar merges and abstractions are proposals that need explicit selection. Originals stay archived and recoverable.',
+        'consolidate.run': 'Dry-run consolidation',
+        'consolidate.running': 'Scanning…',
+        'consolidate.error': 'Could not run consolidation: {error}',
+        'consolidate.empty': 'No consolidation operations were found.',
+        'consolidate.reviewed': 'Reviewed {count} active on-file memories.',
+        'consolidate.counts': '{auto} automatic, {proposals} proposals',
+        'consolidate.auto': 'Automatic',
+        'consolidate.proposal': 'Proposal',
+        'consolidate.autoHint': 'Automatic operations are ticked by default; merge_similar and abstract are never applied until you tick them.',
+        'consolidate.targets': 'Targets',
+        'consolidate.rationale': 'Rationale',
+        'consolidate.basis': 'Basis',
+        'consolidate.newEntry': 'New entry',
+        'consolidate.newEntry.title': 'Title',
+        'consolidate.newEntry.description': 'Description',
+        'consolidate.newEntry.body': 'Body',
+        'consolidate.apply': 'Apply selected ({count})',
+        'consolidate.applying': 'Applying…',
+        'consolidate.applyConfirm': 'Apply {count} selected operations? Both roots are backed up first.',
+        'consolidate.noneSelected': 'Select at least one operation first.',
+        'consolidate.applyError': 'Apply failed: {error}',
+        'maint.kind.dedup_exact': 'Exact dedup',
+        'maint.kind.merge_similar': 'Merge similar',
+        'maint.kind.abstract': 'Abstract',
+        'maint.kind.compact': 'Compact',
+        'maint.kind.flag_conflict': 'Flag conflict',
+        'maint.kind.flag_stale': 'Flag stale',
+        'maint.kind.recheck_inferred': 'Recheck inference',
         'maint.result.title': 'Apply result',
         'maint.result.applied': 'Applied: {count}',
         'maint.result.skipped': 'Skipped: {count}',
@@ -325,6 +371,19 @@ window.__ModuleLoader__.load({
         'detail.updated': '更新',
         'detail.source': '来源',
         'detail.supersedes': '替代',
+        'detail.mergedFrom': '合并自',
+        'detail.compactedFrom': '压缩自',
+        'detail.supersededBy': '归档替代者',
+        'detail.archivedAt': '归档日期',
+        'detail.archivedReason': '归档原因',
+        'detail.inferred': '推断',
+        'detail.inferredFrom': '推断依据',
+        'detail.basis': '依据说明',
+        'detail.confirmed': '已确认',
+        'detail.stale': '过期',
+        'detail.conflict': '冲突',
+        'detail.conflictWith': '冲突对象',
+        'detail.action.confirmInferred': '确认推断',
         'detail.revision': '版本',
         'detail.invalidBanner': '这条记忆已丢弃：已移出索引和默认检索。恢复后重新激活。',
         'detail.formatErrors': '格式错误：{errors}',
@@ -454,6 +513,36 @@ window.__ModuleLoader__.load({
         'maint.plan.applyConfirm': '应用所选的 {count} 条提案？应用前会先备份两个根。',
         'maint.plan.noneSelected': '请先至少勾选一条提案。',
         'maint.plan.defaultSelectionHint': '默认只勾选低风险提案（更新、改标签、加链接）；丢弃、删除、合并、迁移作用域需手动勾选后才会应用。',
+        'consolidate.title': '整理（去重与压缩）',
+        'consolidate.intro': '手动 dry-run 条目级整理。精确重复与安全压缩是自动操作；相似合并与抽象只出提案，必须手动勾选才应用。原条目归档保留，可回退。',
+        'consolidate.run': '运行整理 dry-run',
+        'consolidate.running': '正在扫描…',
+        'consolidate.error': '运行整理失败：{error}',
+        'consolidate.empty': '没有找到可整理的条目。',
+        'consolidate.reviewed': '已检查 {count} 条激活的按需记忆。',
+        'consolidate.counts': '自动 {auto} 条，提案 {proposals} 条',
+        'consolidate.auto': '自动',
+        'consolidate.proposal': '提案',
+        'consolidate.autoHint': '自动操作默认勾选；相似合并与抽象在你手动勾选之前不会应用。',
+        'consolidate.targets': '目标',
+        'consolidate.rationale': '理由',
+        'consolidate.basis': '依据',
+        'consolidate.newEntry': '新条目',
+        'consolidate.newEntry.title': '标题',
+        'consolidate.newEntry.description': '描述',
+        'consolidate.newEntry.body': '正文',
+        'consolidate.apply': '应用所选（{count}）',
+        'consolidate.applying': '正在应用…',
+        'consolidate.applyConfirm': '应用所选的 {count} 条操作？应用前会先备份两个根。',
+        'consolidate.noneSelected': '请先至少勾选一条操作。',
+        'consolidate.applyError': '应用失败：{error}',
+        'maint.kind.dedup_exact': '精确去重',
+        'maint.kind.merge_similar': '相似合并',
+        'maint.kind.abstract': '抽象归纳',
+        'maint.kind.compact': '压缩',
+        'maint.kind.flag_conflict': '标记冲突',
+        'maint.kind.flag_stale': '标记过期',
+        'maint.kind.recheck_inferred': '重评推断',
         'maint.result.title': '应用结果',
         'maint.result.applied': '已应用：{count}',
         'maint.result.skipped': '已跳过：{count}',
@@ -1252,6 +1341,33 @@ window.__ModuleLoader__.load({
         }
       };
 
+      const confirmInferred = async () => {
+        if (detail === null || busy !== null) return;
+        setBusy('confirm');
+        setNotice(null);
+        setActionError(null);
+        try {
+          await postJson(API.consolidateConfirm, {
+            root: root.key,
+            scope: detail.scope ?? detail.meta?.scope,
+            file,
+            expectedRevision: detail.revision,
+          });
+          setNotice(tr('detail.action.done'));
+          await load();
+          if (typeof onChanged === 'function') onChanged();
+        } catch (cause) {
+          if (cause && cause.code === 'MEMORY_STALE') {
+            setActionError(tr('detail.edit.stale'));
+            await load();
+          } else {
+            setActionError(tr('detail.action.error', { error: errorMessage(cause) }));
+          }
+        } finally {
+          setBusy(null);
+        }
+      };
+
       const deleteToTrash = async () => {
         if (detail === null || busy !== null) return;
         if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
@@ -1283,6 +1399,14 @@ window.__ModuleLoader__.load({
       const meta = detail.meta && typeof detail.meta === 'object' ? detail.meta : {};
       const isAlwaysOn = file === 'always-on.md';
       const status = String(meta.status ?? '');
+      const inferred = meta.inferred === true || meta.inferred === 'true';
+      const confirmed = meta.confirmed === true || meta.confirmed === 'true';
+      const boolText = (value) => {
+        if (value === true || value === 'true') return 'true';
+        if (value === false || value === 'false') return 'false';
+        return String(value ?? '');
+      };
+      const listText = (value) => (Array.isArray(value) ? value.map(String).join(', ') : '');
       const bodyLines = Array.isArray(detail.bodyLines) ? detail.bodyLines : [];
       const errors = Array.isArray(detail.errors) ? detail.errors : [];
       const neighbors = detail.neighbors && typeof detail.neighbors === 'object' ? detail.neighbors : {};
@@ -1313,6 +1437,29 @@ window.__ModuleLoader__.load({
       }
       if (typeof meta.supersedes === 'string' && meta.supersedes.length > 0) {
         metaRows.push(metaRow(tr('detail.supersedes'), meta.supersedes));
+      }
+      for (const [key, label, kind] of [
+        ['merged_from', 'detail.mergedFrom', 'list'],
+        ['compacted_from', 'detail.compactedFrom', 'list'],
+        ['superseded_by', 'detail.supersededBy', 'text'],
+        ['archived_at', 'detail.archivedAt', 'text'],
+        ['archived_reason', 'detail.archivedReason', 'text'],
+        ['inferred', 'detail.inferred', 'bool'],
+        ['inferred_from', 'detail.inferredFrom', 'list'],
+        ['basis', 'detail.basis', 'text'],
+        ['confirmed', 'detail.confirmed', 'bool'],
+        ['stale', 'detail.stale', 'bool'],
+        ['conflict', 'detail.conflict', 'bool'],
+        ['conflict_with', 'detail.conflictWith', 'list'],
+      ]) {
+        const value = meta[key];
+        if (value === undefined || value === null || value === '') continue;
+        let rendered;
+        if (kind === 'list') rendered = listText(value);
+        else if (kind === 'bool') rendered = boolText(value);
+        else rendered = String(value);
+        if (rendered.length === 0) continue;
+        metaRows.push(metaRow(tr(label), rendered));
       }
 
       const bodySection = h('div', { style: { marginTop: 12 } },
@@ -1400,6 +1547,14 @@ window.__ModuleLoader__.load({
                 disabled: busy !== null,
                 onClick: () => { void mutate('discard', API.discard); },
               }, busy === 'discard' ? tr('detail.action.working') : tr('detail.action.discard'))
+            : null,
+          inferred && status === 'active' && !confirmed
+            ? h('button', {
+                type: 'button',
+                style: buttonStyle,
+                disabled: busy !== null,
+                onClick: () => { void confirmInferred(); },
+              }, busy === 'confirm' ? tr('detail.action.working') : tr('detail.action.confirmInferred'))
             : null,
           status === 'invalid'
             ? h('button', {
@@ -2535,6 +2690,198 @@ window.__ModuleLoader__.load({
         deploymentSection);
     }
 
+    function ConsolidationSection(props) {
+      const { root, tr, onApplied } = props;
+      const [plan, setPlan] = useState(null);
+      const [loading, setLoading] = useState(false);
+      const [error, setError] = useState(null);
+      const [selected, setSelected] = useState({});
+      const [applying, setApplying] = useState(false);
+      const [applyError, setApplyError] = useState(null);
+      const [result, setResult] = useState(null);
+
+      const run = useCallback(async () => {
+        setLoading(true);
+        setError(null);
+        setApplyError(null);
+        setResult(null);
+        try {
+          const payload = await postJson(API.consolidatePlan, { root: root.key, trigger: 'manual' });
+          const operations = Array.isArray(payload.operations) ? payload.operations : [];
+          setPlan({
+            planId: payload.planId,
+            operations,
+            reviewed: payload.reviewed ?? 0,
+            counts: payload.counts ?? {},
+          });
+          const next = {};
+          for (const operation of operations) {
+            if (operation && operation.auto === true) next[String(operation.id)] = true;
+          }
+          setSelected(next);
+        } catch (cause) {
+          setError(errorMessage(cause));
+        } finally {
+          setLoading(false);
+        }
+      }, [root.key]);
+
+      const apply = useCallback(async () => {
+        if (plan === null || applying) return;
+        const ids = (Array.isArray(plan.operations) ? plan.operations : [])
+          .filter((operation) => selected[String(operation.id)] === true)
+          .map((operation) => String(operation.id));
+        if (ids.length === 0) {
+          setApplyError(tr('consolidate.noneSelected'));
+          return;
+        }
+        if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+          if (!window.confirm(tr('consolidate.applyConfirm', { count: ids.length }))) return;
+        }
+        setApplying(true);
+        setApplyError(null);
+        try {
+          const payload = await postJson(API.consolidateApply, {
+            root: root.key,
+            planId: plan.planId,
+            operationIds: ids,
+          });
+          setResult(payload);
+          setPlan(null);
+          setSelected({});
+          if (typeof onApplied === 'function') onApplied();
+        } catch (cause) {
+          setApplyError(errorMessage(cause));
+        } finally {
+          setApplying(false);
+        }
+      }, [plan, selected, applying, root.key, tr, onApplied]);
+
+      const operations = Array.isArray(plan?.operations) ? plan.operations : [];
+      const selectedCount = operations.filter((operation) => selected[String(operation.id)] === true).length;
+
+      return h('div', { style: cardStyle },
+        h('div', { style: titleStyle }, tr('consolidate.title')),
+        h('div', { style: { ...labelStyle, marginBottom: 8 } }, tr('consolidate.intro')),
+        h('div', { style: rowStyle },
+          h('button', {
+            type: 'button',
+            style: loading ? disabledButtonStyle : primaryButtonStyle,
+            disabled: loading,
+            onClick: () => { void run(); },
+          }, loading ? tr('consolidate.running') : tr('consolidate.run'))),
+        error !== null
+          ? h('div', { style: { ...errorTextStyle, marginTop: 8 } }, tr('consolidate.error', { error }))
+          : null,
+        plan !== null
+          ? h('div', { style: { marginTop: 12 } },
+              h('div', { style: { ...labelStyle, marginBottom: 4 } }, tr('consolidate.reviewed', { count: plan.reviewed ?? 0 })),
+              operations.length === 0
+                ? h('div', { style: labelStyle }, tr('consolidate.empty'))
+                : h('div', null,
+                    h('div', { style: { ...rowStyle, marginBottom: 8 } },
+                      h('span', { style: { ...labelStyle, marginRight: 'auto' } }, tr('consolidate.counts', {
+                        auto: plan.counts?.auto ?? 0,
+                        proposals: plan.counts?.proposals ?? 0,
+                      })),
+                      h('button', {
+                        type: 'button',
+                        style: buttonStyle,
+                        onClick: () => {
+                          const next = {};
+                          for (const operation of operations) next[String(operation.id)] = true;
+                          setSelected(next);
+                        },
+                      }, tr('maint.plan.selectAll')),
+                      h('button', { type: 'button', style: buttonStyle, onClick: () => setSelected({}) }, tr('maint.plan.clearAll'))),
+                    h('div', { style: { ...labelStyle, marginBottom: 8 } }, tr('consolidate.autoHint')),
+                    h('div', { style: { display: 'grid', gap: 8 } }, operations.map((operation) => {
+                      const id = String(operation.id);
+                      const checked = selected[id] === true;
+                      const targets = Array.isArray(operation.targets) ? operation.targets : [];
+                      const create = operation.create && typeof operation.create === 'object' ? operation.create : null;
+                      return h('label', {
+                        key: id,
+                        style: {
+                          display: 'block',
+                          padding: 10,
+                          borderRadius: 6,
+                          background: 'var(--dsw-alias-bg-layer-2)',
+                          border: '1px solid ' + (checked ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-border-l1)'),
+                        },
+                      },
+                        h('div', { style: rowStyle },
+                          h('input', {
+                            type: 'checkbox',
+                            checked,
+                            'aria-label': tr('maint.plan.selectAria', { id }),
+                            onChange: (event) => setSelected({ ...selected, [id]: event.target.checked }),
+                          }),
+                          h('span', { style: badgeStyle }, enumLabel(tr, 'maint.kind.', operation.kind)),
+                          h('span', { style: badgeStyle }, operation.auto === true ? tr('consolidate.auto') : tr('consolidate.proposal')),
+                          h('span', { style: { ...monoStyle, fontWeight: 600 } }, id),
+                          h('span', { style: labelStyle }, enumLabel(tr, 'scope.', operation.scope))),
+                        h('div', { style: { ...labelStyle, marginTop: 6 } }, tr('consolidate.targets')),
+                        targets.length === 0
+                          ? h('div', { style: valueStyle }, tr('common.none'))
+                          : h('div', { style: { display: 'grid', gap: 2 } }, targets.map((target, index) => h('div', { key: index, style: monoStyle },
+                              enumLabel(tr, 'scope.', target.scope) + ' · ' + String(target.file)))),
+                        operation.rationale
+                          ? h('div', { style: { marginTop: 6 } },
+                              h('div', { style: labelStyle }, tr('consolidate.rationale')),
+                              h('div', { style: valueStyle }, String(operation.rationale)))
+                          : null,
+                        operation.basis
+                          ? h('div', { style: { marginTop: 6 } },
+                              h('div', { style: labelStyle }, tr('consolidate.basis')),
+                              h('div', { style: valueStyle }, String(operation.basis)))
+                          : null,
+                        create !== null
+                          ? h('div', { style: { marginTop: 6 } },
+                              h('div', { style: labelStyle }, tr('consolidate.newEntry')),
+                              h('div', { style: valueStyle }, tr('consolidate.newEntry.title') + ': ' + String(create.meta?.title ?? create.file ?? '')),
+                              h('div', { style: valueStyle }, tr('consolidate.newEntry.description') + ': ' + String(create.meta?.description ?? '')),
+                              h('div', { style: { ...monoStyle, whiteSpace: 'pre-wrap', marginTop: 2 } }, truncate(String(create.body ?? ''), 600)))
+                          : null);
+                    })),
+                    h('div', { style: { ...rowStyle, marginTop: 10 } },
+                      h('button', {
+                        type: 'button',
+                        style: applying || selectedCount === 0 ? disabledButtonStyle : primaryButtonStyle,
+                        disabled: applying || selectedCount === 0,
+                        onClick: () => { void apply(); },
+                      }, applying ? tr('consolidate.applying') : tr('consolidate.apply', { count: selectedCount })),
+                      selectedCount === 0
+                        ? h('span', { style: labelStyle }, tr('consolidate.noneSelected'))
+                        : null),
+                    applyError !== null
+                      ? h('div', { style: { ...errorTextStyle, marginTop: 8 } }, tr('consolidate.applyError', { error: applyError }))
+                      : null))
+          : null,
+        result !== null
+          ? h('div', { style: { marginTop: 12 } },
+              h('div', { style: titleStyle }, tr('maint.result.title')),
+              h('div', { style: rowStyle },
+                h('span', { style: badgeStyle }, tr('maint.result.applied', { count: (result.applied ?? []).length })),
+                h('span', { style: badgeStyle }, tr('maint.result.skipped', { count: (result.skipped ?? []).length })),
+                h('span', { style: badgeStyle }, tr('maint.result.errors', { count: (result.errors ?? []).length }))),
+              (result.skipped ?? []).length > 0
+                ? h('div', { style: { marginTop: 8, display: 'grid', gap: 2 } }, (result.skipped ?? []).map((item, index) => h('div', { key: index, style: warnTextStyle },
+                    tr('maint.result.skippedItem', { id: String(item.id ?? ''), kind: enumLabel(tr, 'maint.kind.', item.kind), reason: String(item.reason ?? '') }))))
+                : null,
+              (result.errors ?? []).length > 0
+                ? h('div', { style: { marginTop: 8, display: 'grid', gap: 2 } }, (result.errors ?? []).map((item, index) => h('div', { key: index, style: errorTextStyle },
+                    tr('maint.result.errorItem', { id: String(item.id ?? ''), kind: enumLabel(tr, 'maint.kind.', item.kind), error: String(item.error ?? '') }))))
+                : null,
+              Array.isArray(result.backups) && result.backups.length > 0
+                ? h('div', { style: { marginTop: 8 } },
+                    h('div', { style: labelStyle }, tr('maint.result.backups')),
+                    h('div', { style: { display: 'grid', gap: 2, marginTop: 2 } }, result.backups.map((backup, index) => h('div', { key: index, style: monoStyle },
+                        enumLabel(tr, 'scope.', backup.scope) + ' · ' + String(backup.dir ?? '')))))
+                : null)
+          : null);
+    }
+
     function MaintenanceTab(props) {
       const { root, tr } = props;
       const [audit, setAudit] = useState(null);
@@ -2842,7 +3189,13 @@ window.__ModuleLoader__.load({
               : null)
         : null;
 
-      return h('div', null, modelSection, auditSection, planSection, resultSection);
+      const consolidationSection = h(ConsolidationSection, {
+        key: 'consolidation-card',
+        root,
+        tr,
+        onApplied: () => { void runAudit(); },
+      });
+      return h('div', null, modelSection, auditSection, consolidationSection, planSection, resultSection);
     }
 
     function TrashTab(props) {

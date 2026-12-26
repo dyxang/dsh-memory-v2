@@ -16,9 +16,11 @@ import { buildGraph, buildGraphView, neighborsFor } from '../src/graph.js'
 import { auditMemory } from '../src/audit.js'
 import { buildMaintenancePrompt, buildMaintenanceRepairPrompt, parseMaintenanceResponse } from '../src/prompt.js'
 import { applyProposal } from '../src/maintenance.js'
+import { planConsolidation, applyConsolidationOperation, evidenceHash } from '../src/consolidate.js'
 import { isAlwaysOnFile, isSafeMemoryFile } from '../src/paths.js'
-import { ALWAYS_ON_FILE } from '../src/constants.js'
-import { memoryError } from './budget.js'
+import { ALWAYS_ON_FILE, SCOPES } from '../src/constants.js'
+import { isMetaTrue } from '../src/format.js'
+import { memoryError, combinedIndexUsage } from './budget.js'
 import { MaintenanceModelSettings } from './model-settings.js'
 
 const PLAN_TTL_MS = 60 * 60 * 1000
@@ -38,6 +40,13 @@ export class MemoryService {
     /** @type {Map<string, {planId: string, root: string, proposals: Array<object>, createdAt: number}>} */
     this.plans = new Map()
     this.planSeq = 0
+    /** @type {Map<string, {planId: string, root: string, operations: Array<object>, createdAt: number}>} */
+    this.consolidationPlans = new Map()
+    this.consolidationPlanSeq = 0
+    /** @type {Map<string, Promise<void>>} */
+    this.autoConsolidationRuns = new Map()
+    /** @type {Map<string, { excludeKeys: Set<string>, trigger: string }>} */
+    this.autoConsolidationPending = new Map()
     this.modelSettings = new MaintenanceModelSettings({
       storageRoot: registry.storageRoot,
       config,
@@ -632,6 +641,267 @@ export class MemoryService {
     })
   }
 
+  /* ----------------------------------------------------------- consolidation */
+
+  async planConsolidation(rootKey, { trigger = 'manual' } = {}) {
+    return this._guard('consolidation plan', async () => {
+      const desc = await this._prepared(rootKey)
+      const entriesByScope = {}
+      for (const target of this._targets(desc)) {
+        entriesByScope[target.scope] = await target.store.listEntries({ includeInvalid: true })
+      }
+      const plan = planConsolidation({ entriesByScope })
+      this._pruneConsolidationPlans()
+      const planId = `consolidate-${Date.now().toString(36)}-${++this.consolidationPlanSeq}`
+      this.consolidationPlans.set(planId, {
+        planId,
+        root: desc.key,
+        operations: plan.operations,
+        createdAt: Date.now(),
+      })
+      const operations = plan.operations.map((operation) => ({
+        ...operation,
+        targets: (Array.isArray(operation.targets) ? operation.targets : []).map(({ revision, _entry, ...target }) => target),
+      }))
+      return {
+        ok: true,
+        root: desc.key,
+        planId,
+        trigger,
+        reviewed: plan.counts?.reviewed ?? 0,
+        counts: plan.counts ?? {},
+        operations,
+      }
+    })
+  }
+
+  async applyConsolidation(rootKey, planId, operationIds, { applyAuto = false } = {}) {
+    return this._guard('consolidation apply', async () => {
+      const desc = await this._prepared(rootKey)
+      this._pruneConsolidationPlans()
+      if (typeof planId !== 'string' || planId.length === 0) {
+        throw memoryError('MEMORY_ARGUMENT', 'planId is required')
+      }
+      const plan = this.consolidationPlans.get(planId)
+      if (plan === undefined) {
+        throw memoryError('MEMORY_PLAN_NOT_FOUND', `unknown or expired consolidation plan: ${planId}`)
+      }
+      if (plan.root !== desc.key) {
+        throw memoryError('MEMORY_ARGUMENT', `plan ${planId} was created for root ${plan.root}, not ${desc.key}`)
+      }
+      if (operationIds !== undefined && !Array.isArray(operationIds)) {
+        throw memoryError('MEMORY_ARGUMENT', 'operationIds must be an explicit array of operation ids')
+      }
+      const wanted = new Set((operationIds ?? []).map(String))
+      const selected = plan.operations.filter((operation) => {
+        if (applyAuto && operation.auto === true) return true
+        return wanted.has(String(operation.id))
+      })
+      if (wanted.size > 0 && selected.length === 0 && !applyAuto) {
+        throw memoryError('MEMORY_ARGUMENT', 'none of the requested operations belong to this plan')
+      }
+      if (selected.length === 0) {
+        return { ok: true, root: desc.key, planId, applied: [], skipped: [], errors: [], backups: [] }
+      }
+      const backups = []
+      try {
+        for (const target of this._targets(desc)) {
+          const dir = await target.store.backup('maintenance')
+          backups.push({ scope: target.scope, rootDir: target.rootDir, dir })
+        }
+      } catch (error) {
+        throw memoryError('MEMORY_BACKUP_FAILED', `consolidation backup failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      const stores = { userStore: desc.userStore, projectStore: desc.projectStore }
+      const applied = []
+      const skipped = []
+      const errors = []
+      for (const operation of selected) {
+        let result
+        try {
+          result = await applyConsolidationOperation(operation, stores)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          if (typeof error?.code !== 'string' || !error.code.startsWith('MEMORY_')) {
+            this.logger?.warn?.(`dsh-memory: apply consolidation ${operation.id} failed: ${message}`)
+          }
+          result = { ok: false, error: message }
+        }
+        if (result?.ok === true) {
+          applied.push({ id: operation.id, kind: operation.kind, detail: result.applied ?? null })
+        } else if (result?.skipped !== undefined) {
+          skipped.push({
+            id: operation.id,
+            kind: operation.kind,
+            reason: result.skipped?.reason ?? 'stale',
+            detail: result.skipped ?? null,
+          })
+        } else {
+          errors.push({
+            id: operation.id,
+            kind: operation.kind,
+            error: typeof result?.error === 'string' ? result.error : 'apply failed',
+            ...(typeof result?.rolledBack === 'boolean' ? { rolledBack: result.rolledBack } : {}),
+            ...(typeof result?.rollbackError === 'string' ? { rollbackError: result.rollbackError } : {}),
+            ...(Array.isArray(result?.remaining) && result.remaining.length > 0 ? { remaining: result.remaining } : {}),
+          })
+        }
+      }
+      for (const target of this._targets(desc)) {
+        try {
+          await target.store.reconcileIndex()
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          this.logger?.warn?.(`dsh-memory: index rebuild after consolidation failed for ${target.scope}: ${message}`)
+          errors.push({ id: null, kind: 'reconcile', scope: target.scope, error: message })
+        }
+        try {
+          await this.registry.refreshForRoot(target.rootDir)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          this.logger?.warn?.(`dsh-memory: prompt cache refresh after consolidation failed for ${target.scope}: ${message}`)
+        }
+      }
+      return { ok: true, root: desc.key, planId, applied, skipped, errors, backups }
+    })
+  }
+
+  async confirmInferred(rootKey, scope, file, expectedRevisionInput) {
+    return this._guard('consolidation confirm', async () => {
+      const desc = await this._prepared(rootKey)
+      if (!SCOPES.includes(scope)) throw memoryError('MEMORY_ARGUMENT', `invalid scope: ${String(scope)}`)
+      const store = scope === 'user' ? desc.userStore : desc.projectStore
+      if (!store) throw memoryError('MEMORY_ARGUMENT', `store not available for scope: ${String(scope)}`)
+      if (!isSafeMemoryFile(file) || isAlwaysOnFile(file)) throw memoryError('MEMORY_ARGUMENT', 'invalid memory file')
+      const expectedRevision = expectedRevisionInput?.expectedRevision ?? expectedRevisionInput?.expected_revision ?? expectedRevisionInput
+      if (typeof expectedRevision === 'string' && expectedRevision.trim() === '') {
+        throw memoryError('MEMORY_ARGUMENT', 'expectedRevision must not be empty')
+      }
+      if (expectedRevision !== undefined && typeof expectedRevision !== 'string') {
+        throw memoryError('MEMORY_ARGUMENT', 'expectedRevision must be a string')
+      }
+      const entry = await store.readFile(file)
+      if (!entry.valid || entry.meta?.status !== 'active') {
+        throw memoryError('MEMORY_INVALID', `memory is not active: ${file}`)
+      }
+      if (!isMetaTrue(entry.meta?.inferred)) {
+        throw memoryError('MEMORY_ARGUMENT', `memory is not an inferred entry: ${file}`)
+      }
+      if (expectedRevision !== undefined && entry.revision !== expectedRevision) {
+        throw memoryError('MEMORY_STALE', `memory changed since read: ${file}`)
+      }
+      // Re-anchor the evidence fingerprint at confirmation time so the same
+      // unchanged evidence does not immediately mark the entry stale again.
+      const allEntries = await store.listEntries({ includeInvalid: true })
+      const names = Array.isArray(entry.meta?.inferred_from) ? entry.meta.inferred_from : []
+      const evidenceEntries = names
+        .map((name) => allEntries.find((candidate) => (candidate.meta?.name ?? candidate.file.replace(/\.md$/i, '')) === name))
+        .filter(Boolean)
+      const patch = { confirmed: true, stale: false }
+      if (evidenceEntries.length > 0) patch.evidence_hash = evidenceHash(evidenceEntries)
+      const updated = await store.patchMeta(file, patch, entry.revision)
+      const targets = this._targets(desc)
+      for (const target of targets) {
+        try {
+          await target.store.reconcileIndex()
+        } catch {
+          /* the entry is already saved; the next reconcile will catch up */
+        }
+        try {
+          await this.registry.refreshForRoot(target.rootDir)
+        } catch {
+          /* prompt cache refresh is best effort */
+        }
+      }
+      return {
+        ok: true,
+        root: desc.key,
+        scope,
+        file,
+        revision: updated.revision,
+        confirmed: true,
+      }
+    })
+  }
+
+  // Deterministic auto operations are safe to run after a write or when the
+  // index approaches its cap. Proposals (merge_similar / abstract) are never
+  // applied here; the user still reviews them manually.
+  scheduleAutoConsolidation(memory, trigger = 'write', { excludeTargets = [], excludeKeys = [] } = {}) {
+    if (!memory || !memory.projectStore) return undefined
+    const key = String(memory.rootDir ?? '');
+    const pending = this.autoConsolidationPending.get(key) ?? { excludeKeys: new Set(), trigger }
+    for (const target of Array.isArray(excludeTargets) ? excludeTargets : []) {
+      if (!target || typeof target.file !== 'string') continue
+      if (target.scope !== 'user' && target.scope !== 'project') continue
+      pending.excludeKeys.add(`${target.scope}:${target.file.replace(/\.md$/i, '')}`)
+    }
+    for (const item of Array.isArray(excludeKeys) ? excludeKeys : []) pending.excludeKeys.add(String(item))
+    pending.trigger = trigger
+    this.autoConsolidationPending.set(key, pending)
+    if (this.autoConsolidationRuns.has(key)) return this.autoConsolidationRuns.get(key);
+    const run = (async () => {
+      let next = this.autoConsolidationPending.get(key)
+      while (next !== undefined) {
+        this.autoConsolidationPending.delete(key)
+        await this._runAutoConsolidation(memory, next.trigger, [...next.excludeKeys])
+        next = this.autoConsolidationPending.get(key)
+      }
+    })().finally(() => {
+      this.autoConsolidationRuns.delete(key)
+      const queued = this.autoConsolidationPending.get(key)
+      if (queued === undefined) return
+      this.autoConsolidationPending.delete(key)
+      // A write arrived while the previous pass was finishing; run it with its
+      // own exclusion set instead of leaving the request unhandled.
+      this.scheduleAutoConsolidation(memory, queued.trigger, { excludeKeys: [...queued.excludeKeys] })
+    })
+    this.autoConsolidationRuns.set(key, run)
+    return run
+  }
+
+  async _runAutoConsolidation(memory, trigger, excludeKeys) {
+    try {
+      const entriesByScope = {}
+      if (memory.userStore) entriesByScope.user = await memory.userStore.listEntries({ includeInvalid: true })
+      if (memory.projectStore) entriesByScope.project = await memory.projectStore.listEntries({ includeInvalid: true })
+      if (trigger === 'index-pressure') {
+        const limits = limitsFor(this.config)
+        const usage = combinedIndexUsage(entriesByScope)
+        const lines = usage.lines
+        const chars = usage.chars
+        const nearLines = limits.index.lines > 0 && lines >= Math.floor(limits.index.lines * 0.8)
+        const nearChars = limits.index.chars > 0 && chars >= Math.floor(limits.index.chars * 0.8)
+        if (!nearLines && !nearChars) return
+      }
+      const plan = planConsolidation({ entriesByScope, excludeKeys })
+      const stores = { userStore: memory.userStore, projectStore: memory.projectStore }
+      for (const operation of plan.operations) {
+        if (operation.auto !== true) continue
+        try {
+          await applyConsolidationOperation(operation, stores)
+        } catch (error) {
+          this.logger?.warn?.(`dsh-memory: auto consolidation ${operation.kind} failed: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+      for (const store of [memory.userStore, memory.projectStore]) {
+        if (!store) continue
+        try {
+          await store.reconcileIndex()
+        } catch (error) {
+          this.logger?.warn?.(`dsh-memory: index rebuild after auto consolidation failed: ${error instanceof Error ? error.message : String(error)}`)
+        }
+        try {
+          await this.registry.refreshForRoot(store.rootDir)
+        } catch {
+          /* prompt cache refresh is best effort */
+        }
+      }
+    } catch (error) {
+      this.logger?.warn?.(`dsh-memory: auto consolidation failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
   /* --------------------------------------------------------------- internals */
 
   async _guard(label, task) {
@@ -843,6 +1113,18 @@ export class MemoryService {
       const oldest = [...this.plans.entries()].sort((a, b) => a[1].createdAt - b[1].createdAt)[0]
       if (oldest === undefined) break
       this.plans.delete(oldest[0])
+    }
+  }
+
+  _pruneConsolidationPlans() {
+    const now = Date.now()
+    for (const [id, plan] of this.consolidationPlans) {
+      if (now - plan.createdAt > PLAN_TTL_MS) this.consolidationPlans.delete(id)
+    }
+    while (this.consolidationPlans.size > MAX_PLANS) {
+      const oldest = [...this.consolidationPlans.entries()].sort((a, b) => a[1].createdAt - b[1].createdAt)[0]
+      if (oldest === undefined) break
+      this.consolidationPlans.delete(oldest[0])
     }
   }
 

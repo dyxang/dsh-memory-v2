@@ -49,8 +49,9 @@
 
 - `slugify(text)`
 - `today()` → `YYYY-MM-DD`
-- `parseMemoryFile(text)` → `{ hasFrontmatter, meta, body, errors }`；`meta` 含 name/title/description/type/scope/layer/tags/status/created/updated/source/supersedes；支持 `tags: [a, b]` 与块列表、引号标量；解析失败不抛异常，记入 `errors`。
-- `renderMemoryFile(meta, body)` → 规范化文本（字段顺序固定，`tags` 用 `[a, b]`，可选字段省略）。
+- `parseMemoryFile(text)` → `{ hasFrontmatter, meta, body, errors }`；`meta` 含 name/title/description/type/scope/layer/tags/status/created/updated/source/supersedes；`body` 用 `normalizeBody` 规范化（换行统一、删除全部空行、去掉末尾空白）；支持 `tags: [a, b]` 与块列表、引号标量；解析失败不抛异常，记入 `errors`。
+- `renderMemoryFile(meta, body)` → 规范化文本（字段顺序固定，`tags` 用 `[a, b]`，可选字段省略；正文经 `normalizeBody` 删除全部空行）。
+- `normalizeBody(text)` → 换行统一为 LF，删除所有空行（含只含空格/制表符的行），去掉末尾空白，保留非空行原样。
 - `validateMemoryMeta(meta, { scope, file })` → `{ ok, errors }`（字段枚举、name 与文件名、scope 与根、layer 与文件名、tags 非空且合法、日期格式）。
 - `parseLinks(body)` → `[{ target, alias? }]`，按出现顺序去重。
 - `isSlug(value)`、`isIsoDate(value)`
@@ -78,9 +79,14 @@
 - `listEntries({ includeInvalid = false } = {})` → 条目数组 `{ file, filePath, content, meta, body, revision, valid, errors, mtimeMs }`；跳过 `MEMORY.md`、点开头目录和非 `.md`。
 - `readFile(file)` → 同上条目；不存在抛带 `code = 'MEMORY_NOT_FOUND'` 的错误。
 - `writeFile(file, content, { expectedRevision } = {})` → 原子写；revision 是完整文本 sha256 前 32 位；不匹配抛 `code = 'MEMORY_STALE'`。
-- `updateFile(file, { body, title, description, tags, expectedRevision } = {})` → 只改给定字段；`updated = today()`；保持 name/type/scope/layer/status/created/source/supersedes 不变；返回新条目。
-- `deleteLine(file, lineIndex, expectedRevision)` → 删除 body 第 `lineIndex` 行（0 起），保留其余行，更新 `updated`，返回新条目；越界抛 `MEMORY_ARGUMENT`。
+- `updateFile(file, { body, title, description, tags, expectedRevision } = {})` → 只改给定字段；`updated = today()`；保持 name/type/scope/layer/status/created/source/supersedes 不变；正文写回前经 `normalizeBody` 删除空行；返回新条目。
+- `deleteLine(file, lineIndex, expectedRevision)` → 删除 body 第 `lineIndex` 行（0 起，空行在读取时已不存在），保留其余行，更新 `updated`，返回新条目；越界抛 `MEMORY_ARGUMENT`。
 - `setStatus(file, status, expectedRevision)` → 更新 `status` 与 `updated`。
+- `createFile(file, content)` → 只创建新文件；已存在抛 `MEMORY_EXISTS`。整理生成新条目使用它，避免覆盖。
+- `patchMeta(file, patch, expectedRevision)` → 合并可选元数据字段并保留正文；并发修订不匹配抛 `MEMORY_STALE`。
+- `archiveEntry(file, { supersededBy, reason, expectedRevision })` → 整理归档：置 `status: invalid`，写 `archived_at`、`superseded_by`、`archived_reason`，文件原地保留。
+- `removeFile(file, { expectedRevision })` → 直接删除文件，仅供整理失败回滚生成条目使用；用户删除仍走回收站。
+- `setStatus(file, 'active', expectedRevision)` 恢复时清除 `archived_at`、`archived_reason`、`superseded_by`。
 - `deleteToTrash(file)` → 移到 `<root>/.trash/<YYYYMMDD-HHmmss>/<file>`，返回 `{ batch, file }`；重名时文件名冲突报错。
 - `listTrash()` → `[{ batch, files: [{ file, meta?, content?, mtimeMs }] }]`，批次按新到旧。
 - `restoreTrash(batch, file)` → 移回根目录，目标已存在报错。
@@ -136,6 +142,22 @@
   - `delete`：所有 targets 调 `deleteToTrash`。
   - `move-scope`：把 `targets[0]` 从当前 scope 移到 `changes.toScope`；改 frontmatter `scope` 与 `updated`，写入目标根，源文件移入回收站；目标重名报错。
 - `normalizeProposal(proposal, index)` → 生成稳定 id（`p1`…）与默认字段。
+
+### `src/consolidate.js`
+
+- `CONSOLIDATION_KINDS = ['dedup_exact','merge_similar','abstract','compact','flag_conflict','flag_stale','recheck_inferred']`。
+- `normalizeText(text)` → NFKC、小写、去标点与多余空白，用于精确去重。
+- `extractKeyInfo(text)` → `{ all, numbers, paths, commands }`：数字、路径、反引号命令、拉丁词与中文关键词；合并/压缩前后用于校验关键信息不丢失。
+- `compactText(text)` → `{ changed, body, ... }`：删除重复行与过程叙述；校验输出关键信息是原集合的子集且原关键信息不减少。
+- `detectConflict(a, b)` → 发现同键异值或否定冲突，返回冲突描述或 `null`。
+- `planConsolidation({ entriesByScope, excludeKeys })` → `{ operations, counts }`；`excludeKeys` 中的 `scope:name` 不作为本次操作目标；operations 带 `id`、`kind`、`auto`、`scope`、`targets[{scope,file,name,revision}]`、`rationale`、可选 `basis` 与 `create{scope,file,meta,body}`。只基于 entry 元数据/正文，不调用模型。
+- `applyConsolidationOperation(operation, { userStore, projectStore })` → 执行单条操作，返回 `{ ok, applied?, skipped?, error? }`；先校验全部目标 revision，任一过期则整条跳过；生成条目只创建不覆盖；生成内容做凭据模式扫描；失败时删除新条目并恢复已归档目标。
+- 自动整理只应用 `auto: true` 的 `dedup_exact`、`compact`、`flag_conflict`、`flag_stale`、`recheck_inferred`；`merge_similar` 与 `abstract` 永不自动应用。
+- 抽象只从非 `procedural`、非 always-on、无 `inferred` 的条目取证据；`inferred` 条目带 `inferred_from`、`basis`、`inference_depth: 1`、`evidence_hash`，应用即视为用户确认。偏好要求至少两条同向线索或跨两条实例；决策要求至少两条同类决策共享标签；踩坑要求原文根因已定位。
+
+### `src/secrets.js`
+
+- `findCredential(text)` → 返回命中的凭据模式片段或 `null`；整理生成内容命中时拒绝写入，原条目保持不变。
 
 ### 预算辅助（可放 `src/limits.js` 或 `constants.js`）
 
@@ -197,6 +219,10 @@
   - `GET /memory/models?provider=&model=`：无 provider 返回 `{ providers }`；只有 provider 返回 `{ models }`；两者都有返回 `{ model }`（含 `id`、`name`、`efforts`、`defaultEffort`）
   - `POST /memory/maintenance/plan` `{ root }` → `{ ok, planId, audit, reviewed, proposals, model?, emptyReason?, modelError? }`；模型路由由 `host/model-settings.js` 在每次调用前重新解析：用户偏好（`<storageRoot>/preferences.json`）> 插件部署配置（`maintenanceProvider` + `maintenanceModel` + 可选 `maintenanceReasoningEffort`）> DSH 默认模型；所选路由失效时不静默回退，直接写入 `modelError`。`reviewed` 是 `{ memories, auditIssues, errors, warnings }`；没有 active on-file 记忆时跳过模型调用并返回 `emptyReason: "no-memories"`；首次响应没有任何有效提案且存在校验错误时，会带上原始响应和校验错误自动重试一次；重试后仍无有效提案时返回 `emptyReason: "model-error"`，模型成功返回空提案时返回 `emptyReason: "model-empty"`；`model` 是本次路由的 `{ provider, model, reasoningEffort?, source, attempts }`，`attempts` 是本计划实际尝试的模型调用次数（1 或 2）。`targets` 的 revision 由宿主按 `scope:file` 绑定到计划内部的隐藏快照，响应中的 `proposals[].targets` 不含 revision。计划保存在内存 Map（带时间戳），不自动应用。
   - `POST /memory/maintenance/apply` `{ root, planId, proposalIds }` → 先备份相关根，再逐条 `applyProposal`，重建索引、清缓存，返回 `{ ok, applied, skipped, errors }`。
+  - `POST /memory/consolidate/plan` `{ root, trigger? }` → `{ ok, root, planId, trigger, reviewed, counts, operations }`；`trigger` 默认 `manual`，`index-pressure` 仅在索引用量达到上限 80% 时执行自动操作；返回的 `targets` 不含 revision，计划保存在宿主内存 Map（带时间戳），不自动应用。
+  - `POST /memory/consolidate/apply` `{ root, planId, operationIds?, applyAuto? }` → 先备份相关根，再逐条 `applyConsolidationOperation`，重建索引、清缓存，返回 `{ ok, applied, skipped, errors, backups }`；`applyAuto: true` 会额外选中计划中的全部自动操作。
+  - `POST /memory/consolidate/confirm` `{ root, scope, file, expectedRevision? }` → 确认推断条目：写 `confirmed: true`、`stale: false`，返回 `{ ok, scope, file, revision, confirmed }`。
+  - 写后增量：工具写入或直接写入后，由 `MemoryService.scheduleAutoConsolidation(context, 'write', { excludeTargets })` 异步执行自动操作，不阻塞写入结果，失败只记日志；本次刚写入的目标不进入这次自动整理，下一次写入或手动 dry-run 再覆盖。
 - HTTP 响应：成功 200 `{ ok: true, ... }`；业务失败 200 `{ ok: false, error, code? }`；非法方法 405；服务器异常 500 并 `logger.warn`。
 
 ## 前端 `client.js`
@@ -210,6 +236,7 @@
   4. 编辑：可改 title/description/tags/body；丢弃、恢复、删除到回收站。
   5. 关系图：内联 SVG 展示记忆节点与标签枢纽节点（标签为方形枢纽，记忆按类型着色为圆形）；确定性力导向布局使用空间网格分桶避免全对比较，种子由节点 id 哈希得到；支持拖拽节点固定、拖拽空白平移、滚轮与按钮缩放、适应画面、重新排布、搜索、标签突出、显示/隐藏无效记忆，位置按 `dsh-memory:graph:v2:<root.key>` 写入 localStorage；新记忆基于已保存邻居位置放置，已删除节点的位置会被清理并写回。
   6. 整理：顶部选择整理模型与推理档位（继承插件设置、跟随 DSH 默认、指定 provider/model），显示下一次运行实际生效的路由和插件配置错误；运行结构检查、生成整理提案、勾选提案并应用；显示 rationale、目标文件、变更摘要、跳过与错误、备份提示。生成提案后显示审查记忆数、结构问题数、本次模型路由以及无提案时的原因（无记忆、模型返回空列表或调用/解析失败）。提案界面不显示内部 revision。
+  8. 整理（去重与压缩）：运行整理 dry-run，展示自动操作与提案、目标、理由、依据和新条目预览；自动操作默认勾选，`merge_similar` 与 `abstract` 必须手动勾选；应用后显示应用、跳过、错误与备份信息，并刷新结构检查。详情页展示整理元数据（合并自、归档替代者、推断与依据、冲突与过期标记），并为未确认的推断条目提供确认按钮。
   7. 回收站：列出批次、恢复单条、清空。
 - 只用 `--dsw-alias-*` 主题变量；所有可见文案走 locale；加载中与失败要有提示。
 
@@ -217,6 +244,6 @@
 
 - `node --test tests/*.test.mjs` 在 `dsh-memory` 目录运行，零外部依赖。
 - core 测试覆盖格式解析/渲染、存储读写、逐行删除、丢弃/恢复、回收站、备份、索引重建、图边与邻居、预算截断、审计检查、整理提案解析与 apply。
-- host 测试覆盖 `memory` 工具全部动作、预算拒绝、权限 guard、路由读写与整理 apply（临时 storageRoot，不碰真实记忆）。
+- host 测试覆盖 `memory` 工具全部动作、预算拒绝、权限 guard、路由读写、整理 apply/confirm 与写后自动整理（临时 storageRoot，不碰真实记忆）。
 - `node --check` 检查 `index.js`、`client.js`、`host/*.js`、`src/*.js`；manifest 测试检查 package.json、cordis.patch.yml、locale、icon、exports。
 - 不安装到运行中的 web profile，不提交、不推送。

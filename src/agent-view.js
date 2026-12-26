@@ -2,6 +2,7 @@
 // settings page acts on stays out of this projection.
 
 import { DEFAULT_LIMITS } from './constants.js'
+import { isMetaTrue } from './format.js'
 
 function cleanLines(lines) {
   return (Array.isArray(lines) ? lines : []).map(line => String(line ?? '').trim()).filter(Boolean)
@@ -52,7 +53,15 @@ function memoryLine(entry, scope) {
 
 function toIndexLines(entries, scope) {
   return (Array.isArray(entries) ? entries : [])
-    .filter(entry => entry?.valid !== false && entry?.meta?.status === 'active' && entry?.meta?.layer === 'on-file')
+    .filter(entry => {
+      const meta = entry?.meta ?? {}
+      if (entry?.valid === false || meta.status !== 'active' || meta.layer !== 'on-file') return false
+      // Unconfirmed inferences and stale entries stay searchable but are not
+      // injected into every prompt until the user confirms or refreshes them.
+      if (isMetaTrue(meta.inferred) && !isMetaTrue(meta.confirmed)) return false
+      if (isMetaTrue(meta.stale)) return false
+      return true
+    })
     .map(entry => memoryLine(entry, scope))
     .filter(Boolean)
 }

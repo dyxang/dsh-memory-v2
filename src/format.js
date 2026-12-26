@@ -6,7 +6,18 @@ const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 const REQUIRED_FIELDS = ['name', 'title', 'description', 'type', 'scope', 'layer', 'tags', 'status', 'created', 'updated'];
-const FIELD_ORDER = ['name', 'title', 'description', 'type', 'scope', 'layer', 'tags', 'status', 'created', 'updated', 'source', 'supersedes'];
+const FIELD_ORDER = [
+  'name', 'title', 'description', 'type', 'scope', 'layer', 'tags', 'status', 'created', 'updated',
+  'source', 'supersedes',
+  // Consolidation provenance and lifecycle markers. Optional; absent on hand-written memories.
+  'fact_key', 'merged_from', 'compacted_from', 'superseded_by', 'archived_at', 'archived_reason',
+  'inferred', 'inferred_from', 'basis', 'confirmed', 'inference_depth', 'evidence_hash',
+  'conflict', 'conflict_with', 'stale',
+];
+
+const ARRAY_FIELDS = ['merged_from', 'compacted_from', 'inferred_from', 'conflict_with'];
+const BOOLEAN_FIELDS = ['inferred', 'confirmed', 'conflict', 'stale'];
+const NUMERIC_FIELDS = ['inference_depth'];
 
 export function isSlug(value) {
   return typeof value === 'string' && SLUG_RE.test(value);
@@ -14,6 +25,11 @@ export function isSlug(value) {
 
 export function isTag(value) {
   return typeof value === 'string' && value.length >= 1 && value.length <= 32 && SLUG_RE.test(value);
+}
+
+// Parse booleans as either real booleans or their frontmatter string form.
+export function isMetaTrue(value) {
+  return value === true || value === 'true' || value === 'yes' || value === '1';
 }
 
 export function isIsoDate(value) {
@@ -48,11 +64,13 @@ export function today() {
   return `${y}-${m}-${d}`;
 }
 
-// Strip frontmatter and normalize body: CRLF -> LF, drop leading blank lines and trailing whitespace.
-function normalizeBody(text) {
+// Normalize body text: CRLF -> LF, drop every blank line and trailing whitespace.
+export function normalizeBody(text) {
   return String(text ?? '')
     .replace(/\r\n?/g, '\n')
-    .replace(/^(?:[ \t]*\n)+/, '')
+    .split('\n')
+    .filter(line => line.trim().length > 0)
+    .join('\n')
     .replace(/\s+$/, '');
 }
 
@@ -251,13 +269,28 @@ export function renderMemoryFile(meta, body) {
       lines.push(`tags: [${tags.map(formatScalar).join(', ')}]`);
       continue;
     }
-    if (field === 'source' || field === 'supersedes') {
-      const value = m[field];
-      if (value === undefined || value === null || String(value) === '') continue;
-      lines.push(`${field}: ${formatScalar(value)}`);
+    const value = m[field];
+    if (ARRAY_FIELDS.includes(field)) {
+      if (!Array.isArray(value) || value.length === 0) continue;
+      lines.push(`${field}: [${value.map(formatScalar).join(', ')}]`);
       continue;
     }
-    lines.push(`${field}: ${formatScalar(m[field])}`);
+    if (BOOLEAN_FIELDS.includes(field)) {
+      if (value === undefined || value === null || value === '') continue;
+      lines.push(`${field}: ${isMetaTrue(value) ? 'true' : 'false'}`);
+      continue;
+    }
+    if (NUMERIC_FIELDS.includes(field)) {
+      if (value === undefined || value === null || value === '') continue;
+      const n = Number(value);
+      if (!Number.isFinite(n)) continue;
+      lines.push(`${field}: ${n}`);
+      continue;
+    }
+    if (field !== 'name' && field !== 'title' && field !== 'description' && field !== 'type' && field !== 'scope' && field !== 'layer' && field !== 'status' && field !== 'created' && field !== 'updated') {
+      if (value === undefined || value === null || String(value) === '') continue;
+    }
+    lines.push(`${field}: ${formatScalar(value)}`);
   }
   const header = `---\n${lines.join('\n')}\n---`;
   const bodyText = normalizeBody(body);
@@ -385,6 +418,44 @@ export function validateMemoryMetaDetailed(meta, { scope, file } = {}) {
     } else if (meta.name && meta.supersedes === meta.name) {
       push('INVALID_FIELD', 'supersedes cannot reference itself');
     }
+  }
+
+  if (meta.superseded_by !== undefined && meta.superseded_by !== null && meta.superseded_by !== '') {
+    if (typeof meta.superseded_by !== 'string' || !isSlug(meta.superseded_by)) {
+      push('INVALID_FIELD', `superseded_by must be a valid memory name: ${JSON.stringify(meta.superseded_by)}`);
+    }
+  }
+  for (const field of ARRAY_FIELDS) {
+    const value = meta[field];
+    if (value === undefined || value === null) continue;
+    if (!Array.isArray(value)) {
+      push('INVALID_FIELD', `${field} must be an array of memory names`);
+      continue;
+    }
+    for (const name of value) {
+      if (typeof name !== 'string' || !isSlug(name)) {
+        push('INVALID_FIELD', `${field} must contain valid memory names: ${JSON.stringify(name)}`);
+      }
+    }
+  }
+  for (const field of BOOLEAN_FIELDS) {
+    const value = meta[field];
+    if (value === undefined || value === null || value === '') continue;
+    if (![true, false, 'true', 'false'].includes(value)) {
+      push('INVALID_FIELD', `${field} must be true or false`);
+    }
+  }
+  if (meta.archived_at !== undefined && meta.archived_at !== null && meta.archived_at !== '' && !isIsoDate(meta.archived_at)) {
+    push('INVALID_DATE', `archived_at must be a YYYY-MM-DD date: ${JSON.stringify(meta.archived_at)}`);
+  }
+  if (meta.inference_depth !== undefined && meta.inference_depth !== null && meta.inference_depth !== '') {
+    const depth = Number(meta.inference_depth);
+    if (!Number.isInteger(depth) || depth < 1) {
+      push('INVALID_FIELD', `inference_depth must be a positive integer: ${JSON.stringify(meta.inference_depth)}`);
+    }
+  }
+  if (isMetaTrue(meta.inferred) && meta.layer === 'always-on') {
+    push('INVALID_FIELD', 'inferred memories cannot be always-on rules');
   }
 
   return issues;

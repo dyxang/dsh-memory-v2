@@ -88,7 +88,7 @@ export function parseApplyPatchTargets(input) {
  * Install the write policy for the lifetime of `ctx`.
  * @param {{ctx: object, registry: import('./context.js').MemoryContextRegistry, config: Record<string, unknown>, logger?: {warn: (message: string) => void}, workingDirectory?: object, getWorkingDirectory?: () => object | undefined}} options
  */
-export function installMemoryWritePermission({ ctx, registry, config, logger, workingDirectory, getWorkingDirectory }) {
+export function installMemoryWritePermission({ ctx, registry, config, logger, workingDirectory, getWorkingDirectory, onMemoryWritten }) {
   const allowWrites = config.allowMemoryWrites !== false
   const cwdOptions = { ctx, workingDirectory, getWorkingDirectory }
   // A guard cannot await, so the cwd ensured by pre/post-execute is cached for
@@ -153,7 +153,7 @@ export function installMemoryWritePermission({ ctx, registry, config, logger, wo
   ctx.on('tools/post-execute', async (exec, result, next) => {
     const decision = await next()
     if (result?.isError === true) return decision
-    const warnings = await maintainAfterWrite({ exec, registry, config, logger, cwdOptions, rememberCwd })
+    const warnings = await maintainAfterWrite({ exec, registry, config, logger, cwdOptions, rememberCwd, onMemoryWritten })
     if (warnings.length === 0 || decision?.kind !== 'accept' || Object.hasOwn(decision ?? {}, 'value')) return decision
     const existing = Array.isArray(decision.content)
       ? decision.content
@@ -259,7 +259,7 @@ function rootsFor(registry, exec) {
  * @param {{exec: object, registry: import('./context.js').MemoryContextRegistry, config: Record<string, unknown>, logger?: {warn: (message: string) => void}, cwdOptions: object, rememberCwd: (exec: object, cwd: string) => void}} options
  * @returns {Promise<string[]>}
  */
-async function maintainAfterWrite({ exec, registry, config, logger, cwdOptions, rememberCwd }) {
+async function maintainAfterWrite({ exec, registry, config, logger, cwdOptions, rememberCwd, onMemoryWritten }) {
   const targets = memoryWriteTargets(exec)
   if (targets.length === 0) return []
   const roots = rootsFor(registry, exec)
@@ -292,6 +292,16 @@ async function maintainAfterWrite({ exec, registry, config, logger, cwdOptions, 
       await registry.refreshForRoot(rootDir)
     } catch (error) {
       logger?.warn?.(`dsh-memory: prompt cache refresh failed for ${rootDir}: ${describeError(error)}`)
+    }
+  }
+  if (typeof onMemoryWritten === 'function' && touchedRoots.size > 0) {
+    const first = [...touchedRoots.values()][0]
+    try {
+      onMemoryWritten(first.context, {
+        excludeTargets: hits.map(({ root, file }) => ({ scope: root.scope, file })),
+      })
+    } catch (error) {
+      logger?.warn?.(`dsh-memory: consolidation scheduling failed: ${describeError(error)}`)
     }
   }
   const warnings = []

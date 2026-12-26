@@ -88,6 +88,25 @@ function addArgs(overrides = {}) {
   }
 }
 
+test('memory tool: add and update store bodies without blank lines', async (t) => {
+  const env = await makeEnv(t)
+  const added = await env.call(addArgs({ body: '第一行\n\n第二行\n \n第三行' }))
+  assert.equal(added.ok, true)
+  assert.equal(added.entry.body, '第一行\n第二行\n第三行')
+  const raw = await readFile(join(env.context.projectStore.rootDir, 'price-rule.md'), 'utf8')
+  assert.ok(raw.includes('\n---\n\n第一行\n第二行\n第三行\n'))
+
+  const updated = await env.call({
+    action: 'update',
+    file: 'price-rule.md',
+    scope: 'project',
+    old_string: '第一行',
+    new_string: '第一行\n\n插入行',
+  })
+  assert.equal(updated.ok, true)
+  assert.equal(updated.entry.body, '第一行\n插入行\n第二行\n第三行')
+})
+
 function fakeModelLlm() {
   const models = {
     'provider-a': [
@@ -587,7 +606,7 @@ test('routes: required auth, method check, files and read', async (t) => {
   const env = await makeEnv(t)
   const route = makeRouteCtx()
   installMemoryRoutes({ ctx: route.ctx, service: env.service, logger: env.logger })
-  assert.equal(route.routes.size, 17)
+  assert.equal(route.routes.size, 20)
   for (const definition of route.routes.values()) {
     assert.equal(definition.kind, 'exact')
     assert.equal(definition.auth, 'required')
@@ -1096,7 +1115,7 @@ test('index: enabled mode registers the tool, permission, routes and per-agent p
   assert.equal(agentsInjection.guards.length, 1)
   assert.ok(agentsInjection.handlers.get('agent/created'))
   assert.ok(agentsInjection.handlers.get('agent/disposed'))
-  assert.ok(scopes.some((entry) => entry.services.includes('webServer') && entry.routes.length === 17))
+  assert.ok(scopes.some((entry) => entry.services.includes('webServer') && entry.routes.length === 20))
   assert.ok(scopes.some((entry) => entry.services.includes('llm')))
 
   const deadline = Date.now() + 2000
@@ -2073,4 +2092,119 @@ test('service: saved preference drives the next plan and stale plans are skipped
   assert.equal(applied.skipped[0].reason, 'stale')
   const entry = await env.context.projectStore.readFile('price-rule.md')
   assert.equal(entry.meta.description, '并发修改')
+})
+
+
+test('routes: consolidation dry-run, apply, stale skip and inferred confirmation', async (t) => {
+  const env = await makeEnv(t)
+  const route = makeRouteCtx()
+  installMemoryRoutes({ ctx: route.ctx, service: env.service, logger: env.logger })
+  const first = await env.call(addArgs({ file: 'cons-a.md', title: '同一事实', description: '同一描述', body: '端口 8080。\n路径 /data/cons.mjs。' }))
+  const second = await env.call(addArgs({ file: 'cons-b.md', title: '同一事实', description: '同一描述', body: '端口 8080。\n路径 /data/cons.mjs。\n命令 `pnpm test`。' }))
+  assert.equal(first.ok, true, JSON.stringify(first))
+  assert.equal(second.ok, true, JSON.stringify(second))
+
+  const plan = await callRoute(route.routes, 'POST', '/memory/consolidate/plan', { body: { root: 'project:ws1' } })
+  assert.equal(plan.status, 200)
+  assert.equal(plan.body.ok, true, JSON.stringify(plan.body))
+  assert.ok(plan.body.planId)
+  const dedup = plan.body.operations.find((op) => op.kind === 'dedup_exact')
+  assert.ok(dedup, JSON.stringify(plan.body.operations))
+  assert.equal(dedup.auto, true)
+  assert.ok(dedup.targets.every((target) => target.revision === undefined), 'revisions stay in the host plan')
+
+  const applied = await callRoute(route.routes, 'POST', '/memory/consolidate/apply', {
+    body: { root: 'project:ws1', planId: plan.body.planId, operationIds: [dedup.id] },
+  })
+  assert.equal(applied.body.ok, true, JSON.stringify(applied.body))
+  assert.equal(applied.body.applied.length, 1)
+  assert.equal(applied.body.errors.length, 0)
+  assert.ok(applied.body.backups.length >= 1)
+  const after = await env.context.projectStore.listEntries({ includeInvalid: true })
+  assert.equal(after.find((entry) => entry.file === 'cons-a.md').meta.status, 'invalid')
+  assert.ok(after.find((entry) => entry.file === 'cons-b.md').meta.superseded_by)
+  const created = after.find((entry) => entry.meta.merged_from)
+  assert.ok(created)
+  const index = await readFile(join(env.context.rootDir, 'MEMORY.md'), 'utf8')
+  assert.match(index, new RegExp(created.meta.title))
+  assert.ok(env.context.promptView(limitsFor(env.config)).includes(created.meta.name))
+  for (const query of ['8080', 'pnpm test']) {
+    const search = await env.call({ action: 'search', query })
+    assert.equal(search.ok, true, JSON.stringify(search))
+    assert.ok(search.results.some((result) => result.file === created.file), `consolidated entry must remain recallable for ${query}`)
+  }
+
+  const again = await callRoute(route.routes, 'POST', '/memory/consolidate/plan', { body: { root: 'project:ws1' } })
+  assert.equal(again.body.operations.filter((op) => op.kind === 'dedup_exact').length, 0)
+
+  // A concurrent edit between plan and apply skips the whole operation.
+  const a = await env.call(addArgs({ file: 'race-a.md', title: '竞态事实', description: '竞态描述', body: '端口 9090。' }))
+  const b = await env.call(addArgs({ file: 'race-b.md', title: '竞态事实', description: '竞态描述', body: '端口 9090。\n路径 /data/race.mjs。' }))
+  assert.equal(a.ok, true, JSON.stringify(a))
+  assert.equal(b.ok, true, JSON.stringify(b))
+  const racePlan = await callRoute(route.routes, 'POST', '/memory/consolidate/plan', { body: { root: 'project:ws1' } })
+  const raceOp = racePlan.body.operations.find((op) => op.kind === 'dedup_exact' && op.targets.some((target) => target.file === 'race-a.md'))
+  assert.ok(raceOp, JSON.stringify(racePlan.body.operations))
+  const edited = await env.call({ action: 'update', file: 'race-a.md', scope: 'project', old_string: '端口 9090。', new_string: '端口 9090。\n人工新增。' })
+  assert.equal(edited.ok, true, JSON.stringify(edited))
+  const stale = await callRoute(route.routes, 'POST', '/memory/consolidate/apply', {
+    body: { root: 'project:ws1', planId: racePlan.body.planId, operationIds: [raceOp.id] },
+  })
+  assert.equal(stale.body.ok, true, JSON.stringify(stale.body))
+  assert.equal(stale.body.applied.length, 0)
+  assert.equal(stale.body.skipped.length, 1)
+  assert.equal(stale.body.skipped[0].reason, 'stale')
+  assert.ok((await env.context.projectStore.readFile('race-a.md')).body.includes('人工新增'))
+
+  // An inferred entry that is stale can be confirmed explicitly.
+  const inferredMeta = {
+    name: 'inferred-note', title: '推断记忆', description: '由证据归纳', type: 'semantic',
+    scope: 'project', layer: 'on-file', tags: ['food'], status: 'active',
+    created: '2026-12-20', updated: '2026-12-20', inferred: true, confirmed: false, stale: true,
+    inferred_from: ['cons-a'], basis: 'test',
+  }
+  const inferredText = renderMemoryFile(inferredMeta, '偏好清淡。')
+  const written = await env.context.projectStore.writeFile('inferred-note.md', inferredText)
+  const confirmed = await callRoute(route.routes, 'POST', '/memory/consolidate/confirm', {
+    body: { root: 'project:ws1', scope: 'project', file: 'inferred-note.md', expectedRevision: written.revision },
+  })
+  assert.equal(confirmed.body.ok, true, JSON.stringify(confirmed.body))
+  const reread = await env.context.projectStore.readFile('inferred-note.md')
+  assert.equal(reread.meta.confirmed, 'true')
+  assert.equal(reread.meta.stale, 'false')
+  const promptAfterConfirm = env.context.promptView(limitsFor(env.config))
+  assert.ok(promptAfterConfirm.includes('inferred-note'))
+})
+
+test('service: scheduled write consolidation applies only automatic operations', async (t) => {
+  const env = await makeEnv(t)
+  await env.call(addArgs({ file: 'auto-a.md', title: '自动事实', description: '自动描述', body: '端口 7070。' }))
+  await env.call(addArgs({ file: 'auto-b.md', title: '自动事实', description: '自动描述', body: '端口 7070。\n路径 /data/auto.mjs。' }))
+  await env.call(addArgs({ file: 'auto-pref.md', title: '口味', description: '不要辣', tags: ['food'], body: '不要辣，不要葱，牛肉要瘦。' }))
+  const run = env.service.scheduleAutoConsolidation(env.context, 'write')
+  assert.ok(run)
+  await run
+  const entries = await env.context.projectStore.listEntries({ includeInvalid: true })
+  assert.ok(entries.some((entry) => entry.meta.merged_from))
+  assert.equal(entries.some((entry) => entry.meta.title === '偏好清淡'), false, 'preference abstraction is not automatic')
+  assert.equal(entries.find((entry) => entry.file === 'auto-a.md').meta.status, 'invalid')
+})
+
+
+test('service: scheduled consolidation excludes the just-written target until the next pass', async (t) => {
+  const env = await makeEnv(t)
+  await env.call(addArgs({ file: 'exclude-a.md', title: '排除事实', description: '排除描述', body: '端口 6060。' }))
+  await env.call(addArgs({ file: 'exclude-b.md', title: '排除事实', description: '排除描述', body: '端口 6060。\n路径 /data/exclude.mjs。' }))
+  await env.service.scheduleAutoConsolidation(env.context, 'write', {
+    excludeTargets: [{ scope: 'project', file: 'exclude-a.md' }],
+  })
+  let entries = await env.context.projectStore.listEntries({ includeInvalid: true })
+  assert.equal(entries.find((entry) => entry.file === 'exclude-a.md').meta.status, 'active')
+  assert.equal(entries.some((entry) => entry.meta.merged_from), false)
+  const run = env.service.scheduleAutoConsolidation(env.context, 'write')
+  assert.ok(run)
+  await run
+  entries = await env.context.projectStore.listEntries({ includeInvalid: true })
+  assert.equal(entries.find((entry) => entry.file === 'exclude-a.md').meta.status, 'invalid')
+  assert.ok(entries.some((entry) => entry.meta.merged_from))
 })

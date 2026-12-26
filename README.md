@@ -25,6 +25,7 @@ The bundle inserts one Loader row, `dsh-memory`, and serves the Web settings pag
 - Relationships are computed live from files: shared tags (undirected tag edge), `[[name]]` links (directed link edge), and `supersedes` (new to old). The settings graph draws tags shared by at least two memories as hubs and leaves single-use tags out so isolated memories stay isolated.
 - The `memory` tool offers `list`, `read`, `add`, `update`, `search`, and `discard`; versions stay host-side and structural audits run in the Maintenance panel.
 - Manual maintenance produces proposals from the model; nothing changes until you select and apply them.
+- Entry-level consolidation deduplicates exact facts, compacts process narration, proposes similar merges, and abstracts repeated preferences or decisions. Automatic operations are deterministic and never rewrite procedural memories; originals are tombstoned with `archived_at` and remain restorable.
 - A settings page at **Settings → Memory** browses and edits everything from the browser.
 
 ## Entry point
@@ -36,7 +37,7 @@ Open **Settings → Memory**. The page provides:
 3. Detail view with metadata, body lines, and a per-line delete button (for `always-on.md`, deleting a line removes that rule).
 4. Metadata and body editing (title, description, tags, body) with optimistic conflict checks; discard, restore, and delete to trash.
 5. Interactive SVG relationship graph with tag hubs, link and supersedes edges, deterministic force layout, drag to pin, pan, zoom, fit, re-layout, filter, and label focus; positions are stored per view.
-6. Maintenance panel: choose the maintenance model and default reasoning effort (follow DSH default or pick a provider/model route), run the structural audit, generate proposals (calls the model once when there are active memories to review, plus at most one automatic repair call if the response has no usable proposals; the panel reports the reviewed scope, model route, and why no proposals were produced), tick proposals and apply them, with rationale, targets, change summaries, skipped and failed items, and backup paths. Only low-risk proposals (`update`, `retag`, `link`) are ticked by default; destructive or scope-changing proposals (`discard`, `delete`, `merge`, `move-scope`) must be ticked explicitly, and the apply button stays disabled while nothing is selected.
+6. Maintenance panel: choose the maintenance model and default reasoning effort (follow DSH default or pick a provider/model route), run the structural audit, generate proposals (calls the model once when there are active memories to review, plus at most one automatic repair call if the response has no usable proposals; the panel reports the reviewed scope, model route, and why no proposals were produced), tick proposals and apply them, with rationale, targets, change summaries, skipped and failed items, and backup paths. Only low-risk proposals (`update`, `retag`, `link`) are ticked by default; destructive or scope-changing proposals (`discard`, `delete`, `merge`, `move-scope`) must be ticked explicitly, and the apply button stays disabled while nothing is selected. The same panel offers an entry-level consolidation dry-run: automatic operations (`dedup_exact`, `compact`, conflict and stale flags) are ticked by default, while `merge_similar` and `abstract` must be ticked explicitly. Originals are archived with `status: invalid` and `archived_at`, never deleted by consolidation.
 7. Trash panel: list batches, restore one file, or empty a batch or the whole trash.
 
 ## Configuration
@@ -78,7 +79,8 @@ The authoritative format and tool specification is [docs/memory-format.md](docs/
 
 ## Limitations
 
-- Maintenance is manual. The model is called only when you click generate proposals in the Maintenance panel and there are active on-file memories to review; no background job rewrites memory on its own. A response with no usable proposals may trigger one automatic repair call as part of the same action.
+- Model maintenance is manual. The model is called only when you click generate proposals in the Maintenance panel and there are active on-file memories to review. A response with no usable proposals may trigger one automatic repair call as part of the same action.
+- Entry-level deterministic consolidation may run after a memory write, or when a caller requests index-pressure consolidation; it applies only automatic operations and never applies `merge_similar` or `abstract` without explicit selection.
 - The model can only discard a memory (`status: invalid`). It cannot delete a memory; deletion is reserved for the user in the settings page.
 - Applying proposals compares each target against the snapshot taken when the plan was generated; proposals whose target changed in the meantime are skipped and reported.
 - The settings page requires the host's loopback HTTP routes; the agent tool and prompt injection keep working without opening the page.

@@ -94,6 +94,9 @@ const ROUTES = [
   '/memory/models',
   '/memory/maintenance/plan',
   '/memory/maintenance/apply',
+  '/memory/consolidate/plan',
+  '/memory/consolidate/apply',
+  '/memory/consolidate/confirm',
 ];
 
 test('package.json declares the expected manifest', () => {

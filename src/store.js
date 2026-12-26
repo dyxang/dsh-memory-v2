@@ -277,6 +277,88 @@ export class MemoryStore {
     });
   }
 
+  // Create a brand-new memory file atomically; fail if the name is taken so two
+  // consolidation runs cannot silently overwrite each other's generated entry.
+  async createFile(file, content) {
+    if (!isSafeMemoryFile(file)) throw memoryError('MEMORY_ARGUMENT', `invalid memory file: ${String(file)}`);
+    if (typeof content !== 'string') throw memoryError('MEMORY_ARGUMENT', 'content must be a string');
+    return withRootLock(this.rootDir, async () => {
+      const filePath = resolveMemoryPath(this.rootDir, file);
+      let exists = false;
+      try {
+        await this._resolveContainedPath(file, filePath);
+        exists = true;
+      } catch (err) {
+        if (!err || err.code !== 'MEMORY_NOT_FOUND') throw err;
+      }
+      if (exists) throw memoryError('MEMORY_EXISTS', `memory already exists: ${file}`);
+      await ensureDir(this.rootDir);
+      await atomicWriteFile(filePath, content);
+      const stat = await fs.stat(filePath);
+      return this._buildEntry(file, content, stat.mtimeMs, filePath);
+    });
+  }
+
+  // Remove a generated file without using the trash, for rollback of a failed
+  // create in a multi-file consolidation operation. User deletion still goes through trash.
+  async removeFile(file, { expectedRevision } = {}) {
+    if (!isSafeMemoryFile(file)) throw memoryError('MEMORY_ARGUMENT', `invalid memory file: ${String(file)}`);
+    return withRootLock(this.rootDir, async () => {
+      const entry = await this._readEntryUnlocked(file);
+      if (expectedRevision !== undefined && expectedRevision !== null && expectedRevision !== entry.revision) {
+        throw memoryError('MEMORY_STALE', `memory changed since read: ${file}`);
+      }
+      await fs.unlink(entry.filePath);
+      return { file };
+    });
+  }
+
+  // Patch optional metadata fields while preserving the body and every other field.
+  async patchMeta(file, patch = {}, expectedRevision) {
+    if (!isSafeMemoryFile(file)) throw memoryError('MEMORY_ARGUMENT', `invalid memory file: ${String(file)}`);
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      throw memoryError('MEMORY_ARGUMENT', 'patch must be an object');
+    }
+    return withRootLock(this.rootDir, async () => {
+      const entry = await this._readEntryUnlocked(file);
+      if (expectedRevision !== undefined && expectedRevision !== null && expectedRevision !== entry.revision) {
+        throw memoryError('MEMORY_STALE', `memory changed since read: ${file}`);
+      }
+      this._assertEditable(entry, file);
+      const meta = { ...entry.meta, ...patch, updated: today() };
+      const content = renderMemoryFile(meta, entry.body);
+      const filePath = resolveMemoryPath(this.rootDir, file);
+      await atomicWriteFile(filePath, content);
+      const stat = await fs.stat(filePath);
+      return this._buildEntry(file, content, stat.mtimeMs, filePath);
+    });
+  }
+
+  // Tombstone an original after consolidation. The file stays in place so links,
+  // paths and rollback work; status invalid takes it out of retrieval and index.
+  async archiveEntry(file, { supersededBy, reason, expectedRevision } = {}) {
+    return withRootLock(this.rootDir, async () => {
+      const entry = await this._readEntryUnlocked(file);
+      if (expectedRevision !== undefined && expectedRevision !== null && expectedRevision !== entry.revision) {
+        throw memoryError('MEMORY_STALE', `memory changed since read: ${file}`);
+      }
+      this._assertEditable(entry, file);
+      const meta = {
+        ...entry.meta,
+        status: 'invalid',
+        archived_at: today(),
+        ...(supersededBy ? { superseded_by: supersededBy } : {}),
+        ...(reason ? { archived_reason: reason } : {}),
+        updated: today(),
+      };
+      const content = renderMemoryFile(meta, entry.body);
+      const filePath = resolveMemoryPath(this.rootDir, file);
+      await atomicWriteFile(filePath, content);
+      const stat = await fs.stat(filePath);
+      return this._buildEntry(file, content, stat.mtimeMs, filePath);
+    });
+  }
+
   async updateFile(file, changes = {}) {
     const { body, title, description, tags, expectedRevision } = changes ?? {};
     if (!isSafeMemoryFile(file)) throw memoryError('MEMORY_ARGUMENT', `invalid memory file: ${String(file)}`);
@@ -365,6 +447,12 @@ export class MemoryStore {
       }
       this._assertEditable(entry, file);
       const meta = { ...entry.meta, status, updated: today() };
+      // Restoring a discarded or archived memory clears the tombstone markers.
+      if (status === 'active') {
+        delete meta.archived_at;
+        delete meta.archived_reason;
+        delete meta.superseded_by;
+      }
       const content = renderMemoryFile(meta, entry.body);
       const filePath = resolveMemoryPath(this.rootDir, file);
       await atomicWriteFile(filePath, content);

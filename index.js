@@ -79,11 +79,25 @@ export function apply(ctx, configInput) {
       return task
     }
 
+    const scheduleConsolidation = (context, options = {}) => {
+      const run = service.scheduleAutoConsolidation(context, 'write', options)
+      if (run && typeof run.then === 'function') {
+        track(run)
+        run.catch((error) => logger?.warn?.(`dsh-memory: consolidation failed: ${describeError(error)}`))
+      }
+    }
     scope.effect(
-      () => scope.tools.register(createMemoryTool({ registry, config, logger })),
+      () => scope.tools.register(createMemoryTool({ registry, config, logger, onMutated: scheduleConsolidation })),
       'dsh-memory: memory tool',
     )
-    installMemoryWritePermission({ ctx: scope, registry, config, logger, getWorkingDirectory })
+    installMemoryWritePermission({
+      ctx: scope,
+      registry,
+      config,
+      logger,
+      getWorkingDirectory,
+      onMemoryWritten: scheduleConsolidation,
+    })
 
     /** @type {Map<string, {dispose?: () => unknown}>} */
     const promptFibers = new Map()
