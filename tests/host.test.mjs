@@ -6,6 +6,7 @@ import { join, relative } from 'node:path'
 
 import { limitsFor, normalizeConfig } from '../src/constants.js'
 import { renderMemoryFile } from '../src/format.js'
+import { resolveProjectMemoryRoot } from '../src/paths.js'
 import { MemoryStore } from '../src/store.js'
 import { MemoryContextRegistry } from '../host/context.js'
 import { createMemoryTool } from '../host/tool.js'
@@ -25,13 +26,14 @@ async function makeEnv(t, overrides = {}) {
     warn(message) { this.warnings.push(message) },
   }
   const registry = new MemoryContextRegistry({ config, env: {}, logger })
-  const workspaceRecord = { id: 'ws1', path: workspace, title: 'Workspace One' }
+  const workspaceRecord = { id: 'ws1', title: 'Workspace One', defaultEnvironmentId: 'env1' }
   const workspaceRegistry = {
     list: () => [workspaceRecord],
     get: (id) => (id === 'ws1' ? workspaceRecord : undefined),
-    resolveByPath: async (path) => (path === workspaceRecord.path ? workspaceRecord : undefined),
+    environments: { mainDirectory: (id) => (id === 'env1' ? workspace : undefined) },
+    resolveByPath: async (path) => (path === workspace ? workspaceRecord : undefined),
   }
-  const agent = { session: { id: 's1', header: { cwd: workspaceRecord.path } }, id: 's1' }
+  const agent = { session: { id: 's1', header: { cwd: workspace } }, id: 's1' }
   const context = await registry.contextFor(agent, workspaceRegistry)
   const tool = createMemoryTool({ registry, config, logger })
   const exec = { agent }
@@ -620,6 +622,13 @@ test('routes: required auth, method check, files and read', async (t) => {
   assert.ok(keys.includes('user'))
   assert.ok(keys.includes('project:ws1'))
   assert.ok(keys.includes('session:s1'))
+  // The project root follows the workspace's default environment directory.
+  const projectRoot = status.body.roots.find((root) => root.key === 'project:ws1')
+  assert.equal(projectRoot.rootDir, resolveProjectMemoryRoot({
+    storageRoot: env.storageRoot,
+    workspacePath: env.workspacePath,
+    workspaceId: 'ws1',
+  }))
 
   const wrongMethod = await callRoute(route.routes, 'POST', '/memory/status', { body: {} })
   assert.equal(wrongMethod.status, 405)
@@ -1038,11 +1047,12 @@ test('index: enabled mode registers the tool, permission, routes and per-agent p
   t.after(() => rm(base, { recursive: true, force: true }))
   const workspace = join(base, 'workspace')
   await mkdir(workspace, { recursive: true })
-  const workspaceRecord = { id: 'ws1', path: workspace, title: 'Workspace One' }
+  const workspaceRecord = { id: 'ws1', title: 'Workspace One', defaultEnvironmentId: 'env1' }
   const workspaceRegistry = {
     list: () => [workspaceRecord],
     get: (id) => (id === 'ws1' ? workspaceRecord : undefined),
-    resolveByPath: async (path) => (path === workspaceRecord.path ? workspaceRecord : undefined),
+    environments: { mainDirectory: (id) => (id === 'env1' ? workspace : undefined) },
+    resolveByPath: async (path) => (path === workspace ? workspaceRecord : undefined),
   }
   const logger = { warnings: [], warn(message) { this.warnings.push(message) } }
 
@@ -1080,7 +1090,7 @@ test('index: enabled mode registers the tool, permission, routes and per-agent p
   }
   const agentFiberDisposers = []
   const agent = {
-    session: { id: 's1', header: { cwd: workspaceRecord.path } },
+    session: { id: 's1', header: { cwd: workspace } },
     id: 's1',
     ctx: {
       inject(services, callback) {
@@ -1151,7 +1161,7 @@ test('context: promptFlags select layers and generation blocks stale refresh wri
   const workspace = join(base, 'workspace')
   await mkdir(workspace, { recursive: true })
   const config = normalizeConfig({ storageRoot: join(base, 'storage') })
-  const workspaceRecord = { id: 'ws1', path: workspace, title: 'Workspace One' }
+  const workspaceRecord = { id: 'ws1', title: 'Workspace One', defaultEnvironmentId: 'env1' }
   const registry = new MemoryContextRegistry({
     config,
     env: {},
@@ -1814,10 +1824,11 @@ test('index: passes ctx.get("workingDirectory") to the write permission hook', a
   await mkdir(workspace, { recursive: true })
   await mkdir(moved, { recursive: true })
   const storage = join(base, 'storage')
-  const workspaceRecord = { id: 'ws1', path: workspace, title: 'Workspace One' }
+  const workspaceRecord = { id: 'ws1', title: 'Workspace One', defaultEnvironmentId: 'env1' }
   const workspaceRegistry = {
     list: () => [workspaceRecord],
     get: () => workspaceRecord,
+    environments: { mainDirectory: (id) => (id === 'env1' ? workspace : undefined) },
     resolveByPath: async (path) => (path === workspace ? workspaceRecord : undefined),
   }
   const ensureCalls = []

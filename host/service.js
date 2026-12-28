@@ -26,6 +26,24 @@ import { MaintenanceModelSettings } from './model-settings.js'
 const PLAN_TTL_MS = 60 * 60 * 1000
 const MAX_PLANS = 20
 
+/**
+ * Main directory of a workspace: DSH 0.4 stores it in the environments table
+ * behind `defaultEnvironmentId`; older registries still carry `path`.
+ */
+function workspaceDirectory(workspaceRegistry, workspace) {
+  const environments = workspaceRegistry?.environments
+  const environmentId = workspace?.defaultEnvironmentId
+  if (environments !== undefined && typeof environments.mainDirectory === 'function' && typeof environmentId === 'string') {
+    try {
+      const directory = environments.mainDirectory(environmentId)
+      if (typeof directory === 'string' && directory.length > 0) return directory
+    } catch {
+      // An environment that was removed is handled like a workspace without a directory.
+    }
+  }
+  return typeof workspace?.path === 'string' && workspace.path.length > 0 ? workspace.path : undefined
+}
+
 function recordConsolidationLinks(linkMap, operation) {
   if (!operation?.create?.meta?.name) return
   for (const target of operation.targets ?? []) {
@@ -101,7 +119,7 @@ export class MemoryService {
         if (id === undefined) continue
         const key = `project:${id}`
         if (seen.has(key)) continue
-        const workspacePath = typeof workspace.path === 'string' ? workspace.path : id
+        const workspacePath = workspaceDirectory(workspaceRegistry, workspace) ?? id
         const rootDir = resolveProjectMemoryRoot({
           storageRoot: this.registry.storageRoot,
           workspacePath,
@@ -1017,8 +1035,8 @@ export class MemoryService {
           workspace = undefined
         }
       }
-      if (workspace !== undefined && typeof workspace.path === 'string' && workspace.path.length > 0) {
-        const workspacePath = workspace.path
+      const workspacePath = workspace === undefined ? undefined : workspaceDirectory(workspaceRegistry, workspace)
+      if (workspacePath !== undefined) {
         const rootDir = resolveProjectMemoryRoot({
           storageRoot: this.registry.storageRoot,
           workspacePath,

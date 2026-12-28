@@ -1,6 +1,6 @@
 {
   "name": "@dyxang/dsh-memory-v2",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "type": "module",
   "description": "File-based long-term memory for DeepSeek Harness agents: Markdown memories, always-on rules, an on-demand index, and a settings page for browsing, editing, and manual maintenance.",
@@ -19,7 +19,7 @@
     "agent-memory"
   ],
   "engines": {
-    "dsh": "^0.3.0-rc.4"
+    "dsh": "^0.4.0-rc.1"
   },
   "exports": {
     ".": "./index.js",

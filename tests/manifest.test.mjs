@@ -102,10 +102,10 @@ const ROUTES = [
 test('package.json declares the expected manifest', () => {
   const pkg = readJson('package.json');
   assert.equal(pkg.name, '@dyxang/dsh-memory-v2');
-  assert.equal(pkg.version, '1.0.1');
+  assert.equal(pkg.version, '1.0.2');
   assert.equal(pkg.private, true);
   assert.equal(pkg.type, 'module');
-  assert.equal(pkg.engines?.dsh, '^0.3.0-rc.4');
+  assert.equal(pkg.engines?.dsh, '^0.4.0-rc.1');
   assert.equal(pkg.dependencies, undefined, 'zero runtime dependencies');
   assert.equal(pkg.devDependencies, undefined, 'zero dev dependencies');
   assert.equal(pkg.peerDependencies, undefined, 'zero peer dependencies');
